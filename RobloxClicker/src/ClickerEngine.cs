@@ -24,8 +24,10 @@ namespace RobloxClicker
         public const int DefaultDelay = 100;
 
         // Technical minimum long enough for the game and Windows to register a press.
-        // Not a user setting.
+        // The three-action mode uses a longer experimental hold for the RMB ability.
+        // Neither value is a user setting.
         private const int HoldMilliseconds = 20;
+        private const int HoldMillisecondsBothMouse = 60;
         private const int WaitSliceMilliseconds = 10;
 
         public event Action<string> Stopped;
@@ -236,7 +238,10 @@ namespace RobloxClicker
                     "SendInput не принял нажатие (код " + Marshal.GetLastWin32Error() + ").");
             }
 
-            long holdUntil = Stopwatch.GetTimestamp() + MillisecondsToTicks(HoldMilliseconds);
+            long holdUntil = Stopwatch.GetTimestamp() + MillisecondsToTicks(
+                _mode == ClickMode.KeyAndBothMouseButtons
+                    ? HoldMillisecondsBothMouse
+                    : HoldMilliseconds);
             while (Stopwatch.GetTimestamp() < holdUntil)
             {
                 if (_stopRequested)
