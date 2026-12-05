@@ -24,11 +24,12 @@ namespace RobloxClicker
         public const int DefaultDelay = 100;
 
         // Technical minimum long enough for the game and Windows to register a press.
-        // The three-action mode uses a longer experimental hold for the RMB ability.
+        // The three-action mode uses a short experimental hold for the RMB ability.
         // Neither value is a user setting.
         private const int HoldMilliseconds = 20;
-        private const int HoldMillisecondsBothMouse = 60;
+        private const int HoldMillisecondsBothMouse = 1;
         private const int WaitSliceMilliseconds = 10;
+        private const double SpinThresholdMilliseconds = 2.0;
 
         public event Action<string> Stopped;
 
@@ -242,13 +243,24 @@ namespace RobloxClicker
                 _mode == ClickMode.KeyAndBothMouseButtons
                     ? HoldMillisecondsBothMouse
                     : HoldMilliseconds);
-            while (Stopwatch.GetTimestamp() < holdUntil)
+            while (!_stopRequested)
             {
-                if (_stopRequested)
+                long remaining = holdUntil - Stopwatch.GetTimestamp();
+                if (remaining <= 0)
                 {
                     break;
                 }
-                Thread.Sleep(1);
+
+                double remainingMs = remaining * 1000.0 / Stopwatch.Frequency;
+                if (remainingMs > SpinThresholdMilliseconds)
+                {
+                    Thread.Sleep(1);
+                }
+                else
+                {
+                    // Keep the short tail of the pulse free from Sleep(1) overshoot.
+                    Thread.SpinWait(80);
+                }
             }
 
             if (!ReleaseDown())

@@ -194,6 +194,7 @@ namespace RobloxClicker.Tests
             TestOnlyKeyMode();
             TestKeyAndLmbMode();
             TestThirdMode();
+            TestMinimumDelay();
             TestEmergencyStop();
             TestFocusLoss();
             TestParallelInput();
@@ -1496,6 +1497,25 @@ namespace RobloxClicker.Tests
             CheckNoStuck(VK_Q);
         }
 
+        private static void TestMinimumDelay()
+        {
+            BeginTest("Третий режим с задержкой 10 мс");
+            EnsureAppForeground();
+            SelectMode(2);
+            SetDelayText(10);
+            EnsureHostForeground();
+            CenterCursor();
+            int start = StableEventCount();
+            StartByHotkey();
+            Thread.Sleep(450);
+            StopByHotkey();
+            Thread.Sleep(150);
+            List<Ev> ev = ReadEventsFrom(start);
+            AnalyzeThirdMinimumDelay(ev, VK_Q, 10, "Q + ЛКМ + ПКМ, задержка 10");
+            CheckNoNewClicks(VK_Q, "после задержки 10");
+            CheckNoStuck(VK_Q);
+        }
+
         private static void TestEmergencyStop()
         {
             BeginTest("Экстренная остановка F7");
@@ -1879,9 +1899,9 @@ namespace RobloxClicker.Tests
                 double keyDuration = ku[i].T - kd[i].T;
                 double lmbDuration = mu[i].T - md[i].T;
                 double rmbDuration = ru[i].T - rd[i].T;
-                durationDelta = Math.Max(durationDelta, Math.Abs(keyDuration - 60));
-                durationDelta = Math.Max(durationDelta, Math.Abs(lmbDuration - 60));
-                durationDelta = Math.Max(durationDelta, Math.Abs(rmbDuration - 60));
+                durationDelta = Math.Max(durationDelta, Math.Abs(keyDuration - 1));
+                durationDelta = Math.Max(durationDelta, Math.Abs(lmbDuration - 1));
+                durationDelta = Math.Max(durationDelta, Math.Abs(rmbDuration - 1));
                 minKey = Math.Min(minKey, keyDuration);
                 maxKey = Math.Max(maxKey, keyDuration);
                 sumKey += keyDuration;
@@ -1897,9 +1917,103 @@ namespace RobloxClicker.Tests
                 + ", ЛКМ " + F1(minLmb) + " / " + F1(sumLmb / count) + " / "
                 + F1(maxLmb) + ", ПКМ " + F1(minRmb) + " / " + F1(sumRmb / count)
                 + " / " + F1(maxRmb) + " мс");
-            Check(durationDelta <= 25,
-                label + ": все три действия удерживаются около 60 мс");
+            Check(durationDelta <= 10,
+                label + ": удержание в пределах 10 мс от цели 1 мс (Δ "
+                + F1(durationDelta) + " мс)");
             CheckFirstAndLastIntervals(kd, ku, earlyDelay, lateDelay, label);
+            CheckLastClickIsRelease(events, vk, label);
+        }
+
+        private static void AnalyzeThirdMinimumDelay(
+            List<Ev> events, int vk, int delay, string label)
+        {
+            List<Ev> kd = InjectedKeyEvents(events, vk, "KD");
+            List<Ev> ku = InjectedKeyEvents(events, vk, "KU");
+            List<Ev> md = InjectedMouseEvents(events, "MD");
+            List<Ev> mu = InjectedMouseEvents(events, "MU");
+            List<Ev> rd = InjectedMouseEvents(events, "RD");
+            List<Ev> ru = InjectedMouseEvents(events, "RU");
+
+            Check(kd.Count > 0 && md.Count > 0 && rd.Count > 0,
+                label + ": нажимаются клавиша, ЛКМ и ПКМ");
+            Check(kd.Count == ku.Count && md.Count == mu.Count && rd.Count == ru.Count,
+                label + ": все три действия отпущены");
+            int count = Math.Min(
+                Math.Min(Math.Min(kd.Count, ku.Count), Math.Min(md.Count, mu.Count)),
+                Math.Min(rd.Count, ru.Count));
+            Check(count >= 3, label + ": достаточно циклов (" + count + ")");
+            if (count == 0)
+            {
+                return;
+            }
+
+            double downDelta = 0;
+            double upDelta = 0;
+            for (int i = 0; i < count; i++)
+            {
+                downDelta = Math.Max(downDelta, Math.Abs(kd[i].T - md[i].T));
+                downDelta = Math.Max(downDelta, Math.Abs(kd[i].T - rd[i].T));
+                upDelta = Math.Max(upDelta, Math.Abs(ku[i].T - mu[i].T));
+                upDelta = Math.Max(upDelta, Math.Abs(ku[i].T - ru[i].T));
+            }
+            Check(downDelta <= 10, label + ": нажатие трёх действий одновременно (Δ "
+                + F1(downDelta) + " мс)");
+            Check(upDelta <= 10, label + ": отпускание трёх действий одновременно (Δ "
+                + F1(upDelta) + " мс)");
+
+            double durationDelta = 0;
+            double minKey = double.MaxValue;
+            double maxKey = double.MinValue;
+            double sumKey = 0;
+            double minLmb = double.MaxValue;
+            double maxLmb = double.MinValue;
+            double sumLmb = 0;
+            double minRmb = double.MaxValue;
+            double maxRmb = double.MinValue;
+            double sumRmb = 0;
+            for (int i = 0; i < count; i++)
+            {
+                double keyDuration = ku[i].T - kd[i].T;
+                double lmbDuration = mu[i].T - md[i].T;
+                double rmbDuration = ru[i].T - rd[i].T;
+                durationDelta = Math.Max(durationDelta, Math.Abs(keyDuration - 1));
+                durationDelta = Math.Max(durationDelta, Math.Abs(lmbDuration - 1));
+                durationDelta = Math.Max(durationDelta, Math.Abs(rmbDuration - 1));
+                minKey = Math.Min(minKey, keyDuration);
+                maxKey = Math.Max(maxKey, keyDuration);
+                sumKey += keyDuration;
+                minLmb = Math.Min(minLmb, lmbDuration);
+                maxLmb = Math.Max(maxLmb, lmbDuration);
+                sumLmb += lmbDuration;
+                minRmb = Math.Min(minRmb, rmbDuration);
+                maxRmb = Math.Max(maxRmb, rmbDuration);
+                sumRmb += rmbDuration;
+            }
+            WriteLine("      " + label + ": фактические импульсы клавиша "
+                + F1(minKey) + " / " + F1(sumKey / count) + " / " + F1(maxKey)
+                + ", ЛКМ " + F1(minLmb) + " / " + F1(sumLmb / count) + " / "
+                + F1(maxLmb) + ", ПКМ " + F1(minRmb) + " / " + F1(sumRmb / count)
+                + " / " + F1(maxRmb) + " мс");
+            Check(durationDelta <= 10,
+                label + ": удержание в пределах 10 мс от цели 1 мс (Δ "
+                + F1(durationDelta) + " мс)");
+
+            double minCycle = double.MaxValue;
+            double maxCycle = double.MinValue;
+            double sumCycle = 0;
+            for (int i = 1; i < count; i++)
+            {
+                double interval = kd[i].T - kd[i - 1].T;
+                minCycle = Math.Min(minCycle, interval);
+                maxCycle = Math.Max(maxCycle, interval);
+                sumCycle += interval;
+            }
+            WriteLine("      " + label + ": интервал между нажатиями "
+                + F1(minCycle) + " / " + F1(sumCycle / (count - 1)) + " / "
+                + F1(maxCycle) + " мс (цель задержки " + delay + " мс)");
+            Check(minCycle >= 1 && maxCycle <= 100,
+                label + ": интервалы не содержат искусственных пауз");
+            CheckIntervals(kd, ku, delay, label);
             CheckLastClickIsRelease(events, vk, label);
         }
 
