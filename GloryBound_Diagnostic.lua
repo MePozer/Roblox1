@@ -1,4 +1,4 @@
--- GloryBound diagnostic (read-only). Version 1.8.1
+-- GloryBound diagnostic (read-only). Version 1.9
 -- Delta Executor / Android. No game actions, no HTTP, no loadstring.
 -- Journal is in memory only; death/respawn preserves it, closing the UI does not.
 
@@ -7,7 +7,7 @@ local Workspace = game:GetService("Workspace")
 local UIS = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
 
-local VERSION = "1.8.1"
+local VERSION = "1.9"
 local notify
 local PLACE_ID = tostring(game.PlaceId)
 local CAP = 3000
@@ -118,6 +118,7 @@ local S = {
     features = { normal = false, spin = false, blessing = false, hold = false },
     testUI = {},
     lastButton = nil, attackButton = nil, inputBackend = nil, inputBackendWhy = "",
+    inputBackends = {}, inputBackendOrder = {}, inputBackendName = nil,
     assignMode = false, assignUntil = nil, inputLock = nil, positionPreview = nil,
     tapMs = 80, spinHoldMs = 700, action = nil, positionAction = nil,
     poly = nil, polyResult = "Полигон: тест не запускался.",
@@ -511,7 +512,7 @@ local caps = {
     clipboard = type(setclipboard) == "function" or type(toclipboard) == "function",
     clipboardOK = nil, clipboardErr = nil,
     write = type(writefile) == "function", writeOK = nil, writeErr = nil,
-    inputInjection = "none",
+    inputInjection = "none", inputDetected = "",
     remoteApi = false, remoteWhy = "не проверено", inputMode = "нет",
     executor = "не определён",
 }
@@ -549,85 +550,130 @@ local setClip = type(setclipboard) == "function" and setclipboard or (type(tocli
 -- Input injection is detected, never used at load. The actual single-action
 -- test must be pressed explicitly after calibrating a button.
 do
-    local function apiCall(method, ...)
+    local function apiCall(method, stage, ...)
         local ok, result, err = pcall(method, ...)
-        if not ok then return nil, tostring(result) end
-        if result == false then return nil, tostring(err or "explicit false") end
-        if result == nil and err ~= nil then return nil, tostring(err) end
-        if result == true and err == false then return nil, "nested explicit false" end
+        if not ok then return nil, tostring(result), stage end
+        if result == false then return nil, tostring(err or "explicit false"), stage end
+        if result == nil and err ~= nil then return nil, tostring(err), stage end
+        if result == true and err == false then return nil, "nested explicit false", stage end
         return true
     end
 
-    local vim, vimOk = nil, false
+    local vim
     local okService, service = pcall(function() return game:GetService("VirtualInputManager") end)
-    if okService and service then
-        local okMethod, hasMethod = pcall(function()
-            return type(service.SendMouseButtonEvent) == "function"
-        end)
-        if okMethod and hasMethod then
-            vim, vimOk = service, true
-        end
+    if okService and service then vim = service end
+    local hasVimButton = false
+    local hasVimTouch = false
+    if vim then
+        local okButton, value = pcall(function() return type(vim.SendMouseButtonEvent) == "function" end)
+        hasVimButton = okButton and value == true
+        local okTouch, valueTouch = pcall(function() return type(vim.SendTouchEvent) == "function" end)
+        hasVimTouch = okTouch and valueTouch == true
     end
-    if vimOk then
+    local hasAbs = type(mousemoveabs) == "function"
+    local hasClick = type(mouse1click) == "function"
+    local hasHold = type(mouse1press) == "function" and type(mouse1release) == "function"
+    local order, backends = {}, {}
+    local layerCollector = playerGui -- Instance: PlayerGui is a LayerCollector for game UI
+    local touchId = 1
+    local beginState = (Enum.UserInputState.Begin and Enum.UserInputState.Begin.Value) or 0
+    local endState = (Enum.UserInputState.End and Enum.UserInputState.End.Value) or 2
+
+    if hasVimButton then
         local function vimMove(x, y)
             if type(vim.SendMouseMoveEvent) ~= "function" then return true end
-            return apiCall(vim.SendMouseMoveEvent, vim, x, y, false)
+            return apiCall(vim.SendMouseMoveEvent, "move", vim, x, y, layerCollector)
         end
         local function vimDown(x, y)
             local moved, moveErr = vimMove(x, y)
-            if not moved then return nil, moveErr end
-            return apiCall(vim.SendMouseButtonEvent, vim, x, y, 0, true, false, 0)
+            if not moved then return nil, moveErr, "move" end
+            return apiCall(vim.SendMouseButtonEvent, "down", vim, x, y, 0, true, layerCollector, 0)
         end
         local function vimUp(x, y)
-            return apiCall(vim.SendMouseButtonEvent, vim, x, y, 0, false, false, 0)
+            return apiCall(vim.SendMouseButtonEvent, "up", vim, x, y, 0, false, layerCollector, 0)
         end
-        S.inputBackend = {
-            name = "VIM", hold = true,
+        backends["VIM-mouse"] = {
+            name = "VIM-mouse", hold = true,
             down = vimDown, up = vimUp,
             click = function(x, y)
-                local ok, err = vimDown(x, y)
-                if not ok then return nil, err end
+                local ok, err, stage = vimDown(x, y)
+                if not ok then return nil, err, stage end
                 task.wait(0.03)
                 return vimUp(x, y)
             end,
         }
-    else
-        local hasAbs = type(mousemoveabs) == "function"
-        local hasClick = type(mouse1click) == "function"
-        local hasHold = type(mouse1press) == "function" and type(mouse1release) == "function"
-        if hasAbs and (hasClick or hasHold) then
-            local function move(x, y)
-                return apiCall(mousemoveabs, x, y)
-            end
-            local function mouseDown(x, y)
-                local moved, moveErr = move(x, y)
-                if not moved then return nil, "mousemoveabs: " .. tostring(moveErr) end
-                if hasHold then return apiCall(mouse1press) end
-                if hasClick then return apiCall(mouse1click) end
-                return nil, "mouse press не найден"
-            end
-            local function mouseUp()
-                if hasHold then return apiCall(mouse1release) end
-                return true
-            end
-            S.inputBackend = {
-                name = "mouse-abs", hold = hasHold,
-                down = mouseDown, up = mouseUp,
-                click = function(x, y)
-                    local moved, moveErr = move(x, y)
-                    if not moved then return nil, "mousemoveabs: " .. tostring(moveErr) end
-                    if hasClick then return apiCall(mouse1click) end
-                    local ok, err = mouseDown(x, y)
-                    if not ok then return nil, err end
-                    task.wait(0.03)
-                    return mouseUp()
-                end,
-            }
-        else
-            S.inputBackendWhy = "VIM/mouse-abs + click/hold не найдены"
-        end
+        order[#order + 1] = "VIM-mouse"
     end
-    caps.inputInjection = S.inputBackend and S.inputBackend.name or "none"
+
+    if hasVimTouch then
+        local function touchDown(x, y)
+            return apiCall(vim.SendTouchEvent, "down", vim, touchId, beginState, x, y)
+        end
+        local function touchUp(x, y)
+            return apiCall(vim.SendTouchEvent, "up", vim, touchId, endState, x, y)
+        end
+        backends["VIM-touch"] = {
+            name = "VIM-touch", hold = true,
+            down = touchDown, up = touchUp,
+            click = function(x, y)
+                local ok, err, stage = touchDown(x, y)
+                if not ok then return nil, err, stage end
+                task.wait(0.03)
+                return touchUp(x, y)
+            end,
+        }
+        order[#order + 1] = "VIM-touch"
+    end
+
+    if hasAbs and (hasClick or hasHold) then
+        local function move(x, y)
+            return apiCall(mousemoveabs, "move", x, y)
+        end
+        local function mouseDown(x, y)
+            local moved, moveErr = move(x, y)
+            if not moved then return nil, "mousemoveabs: " .. tostring(moveErr), "move" end
+            if hasHold then return apiCall(mouse1press, "down") end
+            if hasClick then return apiCall(mouse1click, "click") end
+            return nil, "mouse press не найден", "down"
+        end
+        local function mouseUp()
+            if hasHold then return apiCall(mouse1release, "up") end
+            return true
+        end
+        backends["mouse-abs"] = {
+            name = "mouse-abs", hold = hasHold,
+            down = mouseDown, up = mouseUp,
+            click = function(x, y)
+                local moved, moveErr = move(x, y)
+                if not moved then return nil, "mousemoveabs: " .. tostring(moveErr), "move" end
+                if hasClick then return apiCall(mouse1click, "click") end
+                local ok, err, stage = mouseDown(x, y)
+                if not ok then return nil, err, stage end
+                task.wait(0.03)
+                return mouseUp()
+            end,
+        }
+        order[#order + 1] = "mouse-abs"
+    end
+
+    S.inputBackends, S.inputBackendOrder = backends, order
+    local preferred = nil
+    if UIS.TouchEnabled and not UIS.MouseEnabled and backends["VIM-touch"] then
+        preferred = "VIM-touch"
+    elseif backends["VIM-mouse"] then
+        preferred = "VIM-mouse"
+    elseif backends["VIM-touch"] then
+        preferred = "VIM-touch"
+    elseif backends["mouse-abs"] then
+        preferred = "mouse-abs"
+    end
+    S.inputBackend = preferred and backends[preferred] or nil
+    S.inputBackendName = preferred
+    if not preferred then
+        S.inputBackendWhy = "VIM mouse/VIM touch/mouse-abs не найдены"
+    end
+    caps.inputInjection = preferred or "none"
+    caps.inputDetected = table.concat(order, ",")
 end
 
 local function sensitiveName(object)
@@ -1339,16 +1385,19 @@ local function setupInput()
             if button then
                 local buttonId, className = buttonInfo(button)
                 local viewport = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or nil
+                local insetX, insetY = guiInset()
                 S.lastButton = { id = buttonId, class = className, button = button,
                     x = input.Position.X, y = input.Position.Y, at = os.clock(),
                     viewportX = viewport and math.floor(viewport.X) or 0,
-                    viewportY = viewport and math.floor(viewport.Y) or 0 }
+                    viewportY = viewport and math.floor(viewport.Y) or 0,
+                    insetX = insetX, insetY = insetY }
                 if S.assignMode then
                     S.attackButton = {
                         id = buttonId, class = className, x = input.Position.X, y = input.Position.Y,
                         at = os.clock(), button = button,
                         viewportX = viewport and math.floor(viewport.X) or 0,
                         viewportY = viewport and math.floor(viewport.Y) or 0,
+                        insetX = insetX, insetY = insetY,
                     }
                     S.assignMode, S.assignUntil = false, nil
                     say("CAL", string.format(
@@ -2488,8 +2537,9 @@ local function buildReport()
         caps.writeOK == true and "успешно" or (caps.writeOK == false and "ошибка" or "не проверялся"),
         caps.writeOK == false and ("; " .. clean(caps.writeErr, 80)) or ""))
     add("[OK] Интерфейс: " .. (caps.gethui and "gethui (скрытый)" or "PlayerGui (fallback)"))
-    add(string.format("[%s] Input injection: %s; только явные одиночные тесты, не при загрузке",
-        caps.inputInjection ~= "none" and "есть" or "НЕТ", caps.inputInjection))
+    add(string.format("[%s] Input: selected=%s; detected=%s; только явные одиночные тесты",
+        caps.inputInjection ~= "none" and "есть" or "НЕТ",
+        caps.inputInjection, caps.inputDetected ~= "" and caps.inputDetected or "none"))
 
     add("")
     add("=== Тест атаки и позиции ===")
@@ -2531,7 +2581,7 @@ local function buildReport()
     end
     add("HP и distance — клиентские наблюдения; HP может отображаться с задержкой.")
     add("first_hp_drop считается от предыдущего наблюдённого HP (не от startHP); любое снижение не доказывает попадание игрока.")
-    add("=== Прототип v1.8.1 ===")
+    add("=== Прототип v1.9 ===")
     add("Доступно: target HUD и одиночные тесты Normal/Spin/Position — только по явной кнопке, при найденном input backend и назначенной кнопке.")
     add("Нет непрерывного цикла, blessing, auto-dodge и удержания высоты.")
     add("Single attack/Spin используют вручную назначенную кнопку и input backend; B-ID не постоянный.")
@@ -2822,18 +2872,18 @@ end
 local api
 
 local function safeInput(method, x, y)
-    if type(method) ~= "function" then return false, "input method отсутствует" end
-    local pOk, result, err = pcall(method, x, y)
-    if not pOk then return false, tostring(result) end
+    if type(method) ~= "function" then return false, "input method отсутствует", "method" end
+    local pOk, result, err, stage = pcall(method, x, y)
+    if not pOk then return false, tostring(result), stage or "exception" end
     if result == false then
-        return false, tostring(err or "explicit false")
+        return false, tostring(err or "explicit false"), stage
     end
     if result == nil then
-        if err ~= nil then return false, tostring(err) end
+        if err ~= nil then return false, tostring(err), stage end
         return true -- API without a return value: call completed
     end
     if result == true and err == false then
-        return false, "nested explicit false"
+        return false, "nested explicit false", stage
     end
     return true
 end
@@ -2847,14 +2897,14 @@ end
 local function tryReleaseLock(reason)
     local lock = S.inputLock
     if not lock then return true end
-    local ok, err = safeInput(lock.backend and lock.backend.up, lock.x, lock.y)
+    local ok, err, stage = safeInput(lock.backend and lock.backend.up, lock.x, lock.y)
     if ok then
         S.inputLock = nil
         say("ACT", "release_retry_confirmed reason=" .. tostring(reason or "retry"))
         notify("Отпускание подтверждено; ввод разблокирован.")
         return true
     end
-    say("ACT", "release_retry_failed " .. clean(err, 120))
+    say("ACT", "release_retry_failed stage=" .. tostring(stage or "up") .. " " .. clean(err, 120))
     notify("Отпускание всё ещё не подтверждено. Действия заблокированы.", true)
     return false
 end
@@ -2867,16 +2917,18 @@ end
 
 local function releaseAction(action, reason)
     if not action or not action.down then return true end
-    local ok, err = safeInput(action.backend and action.backend.up, action.x, action.y)
+    local ok, err, stage = safeInput(action.backend and action.backend.up, action.x, action.y)
     action.down = false
     if ok then
         say("ACT", "release_confirmed reason=" .. tostring(reason or "stop"))
         return true
     end
-    say("ACT", "release_failed " .. clean(err, 120))
-    setInputLock("release failed: " .. clean(err, 80), action.backend, action.x, action.y)
-    notify("Отпускание не подтверждено; действия заблокированы. Нажмите «Повторить отпуск».", true)
-    return false
+    say("ACT", "release_failed stage=" .. tostring(stage or "up") .. " " .. clean(err, 120))
+    setInputLock("release failed stage=" .. tostring(stage or "up") .. ": " .. clean(err, 80),
+        action.backend, action.x, action.y)
+    notify("Отпускание не подтверждено (" .. tostring(stage or "up") ..
+        "); действия заблокированы. Нажмите «Повторить отпуск».", true)
+    return false, err, stage or "up"
 end
 
 local function cancelActions(reason)
@@ -3134,6 +3186,10 @@ local function validateAttackButton()
     if viewport and (math.floor(viewport.X) ~= button.viewportX or math.floor(viewport.Y) ~= button.viewportY) then
         return false, "размер/ориентация экрана изменились"
     end
+    local insetX, insetY = guiInset()
+    if math.abs(insetX - (button.insetX or 0)) > 0.5 or math.abs(insetY - (button.insetY or 0)) > 0.5 then
+        return false, "GUI inset изменился"
+    end
     local okRect, pos, size = pcall(function()
         return button.button.AbsolutePosition, button.button.AbsoluteSize
     end)
@@ -3215,9 +3271,9 @@ local function runSingleAttack(kind)
             if S.test.active then stopAttackTest("target lost") end
             return
         end
-        local ok, err
+        local ok, err, stage
         if kind == "spin" then
-            ok, err = safeInput(backend.down, action.x, action.y)
+            ok, err, stage = safeInput(backend.down, action.x, action.y)
             if ok then
                 action.down = true
                 task.wait(math.max(0.1, (S.spinHoldMs or 700) / 1000))
@@ -3226,12 +3282,13 @@ local function runSingleAttack(kind)
                     if S.action == action then S.action = nil end
                     return
                 end
-                local released, releaseErr = releaseAction(action, "spin release")
+                local released, releaseErr, releaseStage = releaseAction(action, "spin release")
                 if released then
                     say("ACT", string.format("spin_released held=%dms", S.spinHoldMs or 700))
                 else
-                    say("ACT", "spin_release_failed " .. clean(releaseErr, 120))
-                    notify("Spin: отпускание не подтверждено; действия заблокированы.", true)
+                    stage = releaseStage or "up"
+                    say("ACT", "spin_release_failed stage=" .. tostring(stage) .. " " .. clean(releaseErr, 120))
+                    notify("Spin: отпускание не подтверждено (" .. tostring(stage) .. "); действия заблокированы.", true)
                     if S.test.active then stopAttackTest("input release failed") end
                     if S.action == action then S.action = nil end
                     return
@@ -3239,21 +3296,21 @@ local function runSingleAttack(kind)
             end
         else
             if backend.hold then
-                ok, err = safeInput(backend.down, action.x, action.y)
+                ok, err, stage = safeInput(backend.down, action.x, action.y)
                 if ok then
                     action.down = true
                     task.wait(math.max(0.03, (S.tapMs or 80) / 1000))
                     if not action.cancelled then
-                        local released, releaseErr = releaseAction(action, "tap release")
+                        local released, releaseErr, releaseStage = releaseAction(action, "tap release")
                         if released then
                             say("ACT", string.format("tap_released held=%dms", S.tapMs or 80))
                         else
-                            ok, err = false, releaseErr
+                            ok, err, stage = false, releaseErr, releaseStage or "up"
                         end
                     end
                 end
             elseif backend.click then
-                ok, err = safeInput(backend.click, action.x, action.y)
+                ok, err, stage = safeInput(backend.click, action.x, action.y)
             end
         end
         if action.cancelled or S.closed then
@@ -3262,8 +3319,9 @@ local function runSingleAttack(kind)
             return
         end
         if not ok then
-            say("ACT", "input_failed kind=" .. tostring(kind) .. " " .. clean(err, 120))
-            notify("Одиночный тест: ввод/отпускание не подтверждены; см. ACT.", true)
+            say("ACT", "input_failed kind=" .. tostring(kind) .. " stage=" .. tostring(stage or "?") ..
+                " " .. clean(err, 120))
+            notify("Одиночный тест: ошибка " .. tostring(stage or "input") .. "; см. ACT.", true)
             if S.test.active then stopAttackTest("input failed") end
             if S.action == action then S.action = nil end
             return
@@ -3546,7 +3604,7 @@ local function runPolygonAttack(kind)
             return
         end
         if kind == "spin" then
-            local ok, err = safeInput(backend.down, poly.x, poly.y)
+            local ok, err, stage = safeInput(backend.down, poly.x, poly.y)
             if ok then
                 poly.down = true
                 task.wait(math.max(0.1, (S.spinHoldMs or 700) / 1000))
@@ -3555,47 +3613,49 @@ local function runPolygonAttack(kind)
                     if S.poly == poly then S.poly = nil end
                     return
                 end
-                local released, releaseErr = releaseAction(poly, "poly spin release")
+                local released, releaseErr, releaseStage = releaseAction(poly, "poly spin release")
                 if not released then
-                    S.polyResult = "Spin: ошибка отпускания; INPUT LOCK"
-                    say("POLY", "release_failed " .. clean(releaseErr, 120))
+                    S.polyResult = "Spin: ошибка " .. tostring(releaseStage or "up") .. "; INPUT LOCK"
+                    say("POLY", "release_failed stage=" .. tostring(releaseStage or "up") ..
+                        " " .. clean(releaseErr, 120))
                 elseif ok then
-                    S.polyResult = "Spin: ввод отправлен без ошибки; попадание НЕ подтверждено"
+                    S.polyResult = "Spin: down+up без ошибки; попадание НЕ подтверждено"
                     say("POLY", "input_sent kind=spin; activation=unverified")
                 end
             else
-                S.polyResult = "Spin: ошибка ввода: " .. clean(err, 120)
-                say("POLY", "input_failed " .. clean(err, 120))
+                S.polyResult = "Spin: ошибка " .. tostring(stage or "input") .. ": " .. clean(err, 120)
+                say("POLY", "input_failed stage=" .. tostring(stage or "input") .. " " .. clean(err, 120))
             end
         else
-            local ok, err
+            local ok, err, stage
             if backend.hold then
-                ok, err = safeInput(backend.down, poly.x, poly.y)
+                ok, err, stage = safeInput(backend.down, poly.x, poly.y)
                 if ok then
                     poly.down = true
                     task.wait(math.max(0.03, (S.tapMs or 80) / 1000))
                     if not poly.cancelled then
-                        local released, releaseErr = releaseAction(poly, "poly tap release")
+                        local released, releaseErr, releaseStage = releaseAction(poly, "poly tap release")
                         if not released then
-                            S.polyResult = "Обычная: ошибка отпускания; INPUT LOCK"
-                            say("POLY", "release_failed " .. clean(releaseErr, 120))
+                            S.polyResult = "Обычная: ошибка " .. tostring(releaseStage or "up") .. "; INPUT LOCK"
+                            say("POLY", "release_failed stage=" .. tostring(releaseStage or "up") ..
+                                " " .. clean(releaseErr, 120))
                         elseif ok then
-                            S.polyResult = "Обычная: ввод отправлен без ошибки; попадание НЕ подтверждено"
+                            S.polyResult = "Обычная: down+up без ошибки; попадание НЕ подтверждено"
                             say("POLY", "input_sent kind=normal; activation=unverified")
                         end
                     end
                 else
-                    S.polyResult = "Обычная: ошибка ввода: " .. clean(err, 120)
-                    say("POLY", "input_failed " .. clean(err, 120))
+                    S.polyResult = "Обычная: ошибка " .. tostring(stage or "input") .. ": " .. clean(err, 120)
+                    say("POLY", "input_failed stage=" .. tostring(stage or "input") .. " " .. clean(err, 120))
                 end
             elseif backend.click then
-                ok, err = safeInput(backend.click, poly.x, poly.y)
+                ok, err, stage = safeInput(backend.click, poly.x, poly.y)
                 if ok then
-                    S.polyResult = "Обычная: ввод отправлен без ошибки; попадание НЕ подтверждено"
+                    S.polyResult = "Обычная: click без ошибки; попадание НЕ подтверждено"
                     say("POLY", "input_sent kind=normal; activation=unverified")
                 else
-                    S.polyResult = "Обычная: ошибка ввода: " .. clean(err, 120)
-                    say("POLY", "input_failed " .. clean(err, 120))
+                    S.polyResult = "Обычная: ошибка " .. tostring(stage or "click") .. ": " .. clean(err, 120)
+                    say("POLY", "input_failed stage=" .. tostring(stage or "click") .. " " .. clean(err, 120))
                 end
             end
         end
@@ -4093,7 +4153,7 @@ end
 local function createPolygonPanel()
     local vw = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize.X or 360
     local panelWidth = math.clamp(math.floor(vw * 0.90), 280, 340)
-    local panelHeight = 342
+    local panelHeight = 374
     local panel = mk("Frame", {
         Name = "PolygonPanel", AnchorPoint = Vector2.new(0.5, 0.5),
         Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(panelWidth, panelHeight),
@@ -4124,28 +4184,33 @@ local function createPolygonPanel()
     }, panel)
     local inner = panelWidth - 20
     local half = math.floor((inner - 8) / 2)
+    local bInput = mk("TextButton", {
+        Position = UDim2.fromOffset(10, 118), Size = UDim2.fromOffset(inner, 28),
+        BackgroundColor3 = PANEL2, BorderSizePixel = 0, Text = "Input: ...",
+        TextColor3 = TEXT, TextSize = 11, Font = Enum.Font.SourceSansBold, ZIndex = 45,
+    }, panel); corner(bInput, 7)
     local bAssign = mk("TextButton", {
-        Position = UDim2.fromOffset(10, 118), Size = UDim2.fromOffset(inner, 44),
+        Position = UDim2.fromOffset(10, 152), Size = UDim2.fromOffset(inner, 42),
         BackgroundColor3 = BLUE, BorderSizePixel = 0, Text = "Назначить атаку",
         TextColor3 = TEXT, TextSize = 14, Font = Enum.Font.SourceSansBold, ZIndex = 45,
     }, panel); corner(bAssign, 8)
     local bNormal = mk("TextButton", {
-        Position = UDim2.fromOffset(10, 170), Size = UDim2.fromOffset(half, 48),
+        Position = UDim2.fromOffset(10, 202), Size = UDim2.fromOffset(half, 46),
         BackgroundColor3 = GREEN, BorderSizePixel = 0, Text = "Тест обычной",
         TextColor3 = TEXT, TextSize = 13, Font = Enum.Font.SourceSansBold, TextWrapped = true, ZIndex = 45,
     }, panel); corner(bNormal, 8)
     local bSpin = mk("TextButton", {
-        Position = UDim2.fromOffset(10 + half + 8, 170), Size = UDim2.fromOffset(half, 48),
+        Position = UDim2.fromOffset(10 + half + 8, 202), Size = UDim2.fromOffset(half, 46),
         BackgroundColor3 = BLUE, BorderSizePixel = 0, Text = "Тест Spin",
         TextColor3 = TEXT, TextSize = 13, Font = Enum.Font.SourceSansBold, TextWrapped = true, ZIndex = 45,
     }, panel); corner(bSpin, 8)
     local bStop = mk("TextButton", {
-        Position = UDim2.fromOffset(10, 226), Size = UDim2.new(1, -20, 0, 50),
+        Position = UDim2.fromOffset(10, 256), Size = UDim2.new(1, -20, 0, 48),
         BackgroundColor3 = RED, BorderSizePixel = 0, Text = "СТОП",
         TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 16, Font = Enum.Font.SourceSansBold, ZIndex = 45,
     }, panel); corner(bStop, 8)
     local note = mk("TextLabel", {
-        Position = UDim2.fromOffset(10, 284), Size = UDim2.new(1, -20, 0, 46),
+        Position = UDim2.fromOffset(10, 312), Size = UDim2.new(1, -20, 0, 50),
         BackgroundTransparency = 1,
         Text = "Одно действие, без NPC и перемещения. Ошибка ввода показывается здесь. Отсутствие ошибки НЕ доказывает попадание.",
         TextColor3 = MUTED, TextSize = 9, Font = Enum.Font.SourceSans,
@@ -4155,13 +4220,16 @@ local function createPolygonPanel()
 
     local function refreshPolygon()
         local inputName = S.inputBackend and S.inputBackend.name or "none"
+        local detected = table.concat(S.inputBackendOrder or {}, ", ")
+        if detected == "" then detected = "none" end
         local buttonName = S.attackButton and S.attackButton.id or "не назначена"
         local recName = S.rec and "on" or "off"
         local lockName = S.inputLock and "INPUT LOCK" or "ok"
         status.Text = string.format(
-            "Кнопка: %s | Input: %s\nЗапись: %s | Lock: %s\nРезультат: %s",
-            buttonName, inputName, recName, lockName, clean(S.polyResult, 150)
+            "Кнопка: %s | Input: %s\nDetected: %s\nЗапись: %s | Lock: %s\nРезультат: %s",
+            buttonName, inputName, detected, recName, lockName, clean(S.polyResult, 120)
         )
+        bInput.Text = "Input: " .. inputName
         bAssign.Text = S.assignMode and "Жду нажатие кнопки..." or "Назначить атаку"
         bAssign.BackgroundColor3 = S.assignMode and GREEN or BLUE
         if S.poly then
@@ -4196,8 +4264,32 @@ local function createPolygonPanel()
         end)
     end
 
+    local function cycleInput()
+        if S.inputLock or S.assignMode or S.poly or S.test.active or S.action or S.positionAction then
+            notify("Нельзя менять Input во время действия/INPUT LOCK.", true)
+            return
+        end
+        local order = S.inputBackendOrder or {}
+        if #order <= 1 then
+            notify("Доступен только один способ ввода: " .. (S.inputBackendName or "none"))
+            return
+        end
+        local index = 1
+        for i, name in ipairs(order) do
+            if name == S.inputBackendName then index = i break end
+        end
+        local nextName = order[(index % #order) + 1]
+        S.inputBackendName = nextName
+        S.inputBackend = S.inputBackends[nextName]
+        caps.inputInjection = nextName
+        say("SYS", "input selected=" .. nextName .. "; no_auto_fallback")
+        notify("Input: " .. nextName .. " (выбран вручную).")
+        refreshPolygon()
+    end
+
     uiConn(close.Activated:Connect(guard("poly-close", hide)))
     uiConn(U.polyButton.Activated:Connect(guard("poly-open", open)))
+    uiConn(bInput.Activated:Connect(guard("poly-input", cycleInput)))
     uiConn(bAssign.Activated:Connect(guard("poly-assign", function()
         if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
         ensureRecording(function() beginAssignMode() end)
