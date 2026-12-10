@@ -1,4 +1,4 @@
--- GloryBound diagnostic (read-only). Version 1.3
+-- GloryBound diagnostic (read-only). Version 1.8
 -- Delta Executor / Android. No game actions, no HTTP, no loadstring.
 -- Journal is in memory only; death/respawn preserves it, closing the UI does not.
 
@@ -7,7 +7,8 @@ local Workspace = game:GetService("Workspace")
 local UIS = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
 
-local VERSION = "1.3"
+local VERSION = "1.8"
+local notify
 local PLACE_ID = tostring(game.PlaceId)
 local CAP = 3000
 local RADIUS = 65
@@ -22,6 +23,15 @@ local MAX_TRACK_ANIM_STOPS = 48
 local OBJECT_ID_CAP = 200
 local STRING_ID_CAP = 128
 local STRING_STORE_LIMIT = 256
+local CLIP_SAFE_LIMIT = 32768
+local REPORT_PAGE_LINES = 40
+local TEST_DEFAULT_HEIGHT = 6
+local TEST_HEIGHT_MAX = 50
+local POSITION_MOVE_LIMIT = 90
+local POSITION_TARGET_SLOP = 5
+local POSITION_ROOT_SLOP = 5
+local ASSIGN_TIMEOUT = 10
+local POSITION_PREVIEW_TIMEOUT = 15
 local T0 = os.clock()
 local WALL_START = "?"
 
@@ -91,6 +101,27 @@ local S = {
     everAnim = false, everHuman = false, everEnemy = false, everTool = false, attrOK = false,
     animatorMissing = false, enemyAnimatorMissing = false,
     rootFoundEver = false, rootSource = "?", rootChanges = 0, rootLastAt = nil, rootMissing = false,
+    targetModel = nil, targetLabel = "", targetKind = "",
+    test = {
+        active = false, mode = "none", targetModel = nil, targetLabel = "", targetKind = "",
+        startAt = nil, startHP = nil, startDist = nil, startDist3D = nil,
+        startDeaths = 0, startRoot = nil,
+        firstHpAt = nil, firstHpValue = nil, firstHpFrom = nil, firstHpDelta = nil,
+        hpDrops = 0, lastHpAt = nil, lastHpDelta = nil, lastHP = nil, endAt = nil,
+        endHP = nil, endDist = nil, endDist3D = nil, reason = "", startTags = {}, lastSummary = nil,
+    },
+    positionTest = {
+        active = false, height = TEST_DEFAULT_HEIGHT, targetModel = nil, targetLabel = "",
+        startAt = nil, startDist = nil, startDist3D = nil, startDY = nil,
+        startDeaths = 0, startRoot = nil, endDist3D = nil, lastSummary = nil,
+    },
+    features = { normal = false, spin = false, blessing = false, hold = false },
+    testUI = {},
+    lastButton = nil, attackButton = nil, inputBackend = nil, inputBackendWhy = "",
+    assignMode = false, assignUntil = nil, inputLock = nil, positionPreview = nil,
+    tapMs = 80, spinHoldMs = 700, action = nil, positionAction = nil,
+    poly = nil, polyResult = "Полигон: тест не запускался.",
+    clipboardLargeSkips = 0,
     objectIds = setmetatable({}, { __mode = "k" }), objectIdCount = 0, objectIdOverflow = 0,
     stringIds = {}, stringIdCount = 0, stringIdOverflow = 0, stringIdLong = 0,
     unmapped = 0, inputOK = false,
@@ -480,6 +511,7 @@ local caps = {
     clipboard = type(setclipboard) == "function" or type(toclipboard) == "function",
     clipboardOK = nil, clipboardErr = nil,
     write = type(writefile) == "function", writeOK = nil, writeErr = nil,
+    inputInjection = "none",
     remoteApi = false, remoteWhy = "не проверено", inputMode = "нет",
     executor = "не определён",
 }
@@ -513,6 +545,90 @@ do
 end
 
 local setClip = type(setclipboard) == "function" and setclipboard or (type(toclipboard) == "function" and toclipboard or nil)
+
+-- Input injection is detected, never used at load. The actual single-action
+-- test must be pressed explicitly after calibrating a button.
+do
+    local function apiCall(method, ...)
+        local ok, result, err = pcall(method, ...)
+        if not ok then return nil, tostring(result) end
+        if result == false then return nil, tostring(err or "explicit false") end
+        if result == nil and err ~= nil then return nil, tostring(err) end
+        if result == true and err == false then return nil, "nested explicit false" end
+        return true
+    end
+
+    local vim, vimOk = nil, false
+    local okService, service = pcall(function() return game:GetService("VirtualInputManager") end)
+    if okService and service then
+        local okMethod, hasMethod = pcall(function()
+            return type(service.SendMouseButtonEvent) == "function"
+        end)
+        if okMethod and hasMethod then
+            vim, vimOk = service, true
+        end
+    end
+    if vimOk then
+        local function vimMove(x, y)
+            if type(vim.SendMouseMoveEvent) ~= "function" then return true end
+            return apiCall(vim.SendMouseMoveEvent, vim, x, y, false)
+        end
+        local function vimDown(x, y)
+            local moved, moveErr = vimMove(x, y)
+            if not moved then return nil, moveErr end
+            return apiCall(vim.SendMouseButtonEvent, vim, x, y, 0, true, false, 0)
+        end
+        local function vimUp(x, y)
+            return apiCall(vim.SendMouseButtonEvent, vim, x, y, 0, false, false, 0)
+        end
+        S.inputBackend = {
+            name = "VIM", hold = true,
+            down = vimDown, up = vimUp,
+            click = function(x, y)
+                local ok, err = vimDown(x, y)
+                if not ok then return nil, err end
+                task.wait(0.03)
+                return vimUp(x, y)
+            end,
+        }
+    else
+        local hasAbs = type(mousemoveabs) == "function"
+        local hasClick = type(mouse1click) == "function"
+        local hasHold = type(mouse1press) == "function" and type(mouse1release) == "function"
+        if hasAbs and (hasClick or hasHold) then
+            local function move(x, y)
+                return apiCall(mousemoveabs, x, y)
+            end
+            local function mouseDown(x, y)
+                local moved, moveErr = move(x, y)
+                if not moved then return nil, "mousemoveabs: " .. tostring(moveErr) end
+                if hasHold then return apiCall(mouse1press) end
+                if hasClick then return apiCall(mouse1click) end
+                return nil, "mouse press не найден"
+            end
+            local function mouseUp()
+                if hasHold then return apiCall(mouse1release) end
+                return true
+            end
+            S.inputBackend = {
+                name = "mouse-abs", hold = hasHold,
+                down = mouseDown, up = mouseUp,
+                click = function(x, y)
+                    local moved, moveErr = move(x, y)
+                    if not moved then return nil, "mousemoveabs: " .. tostring(moveErr) end
+                    if hasClick then return apiCall(mouse1click) end
+                    local ok, err = mouseDown(x, y)
+                    if not ok then return nil, err end
+                    task.wait(0.03)
+                    return mouseUp()
+                end,
+            }
+        else
+            S.inputBackendWhy = "VIM/mouse-abs + click/hold не найдены"
+        end
+    end
+    caps.inputInjection = S.inputBackend and S.inputBackend.name or "none"
+end
 
 local function sensitiveName(object)
     local name = ""
@@ -932,7 +1048,7 @@ corner(main, 12); stroke(main, LINE, 1)
 local title = mk("TextButton", {
     Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 36),
     BackgroundColor3 = PANEL, AutoButtonColor = false, BorderSizePixel = 0,
-    Text = "  GB Diag", TextColor3 = TEXT, TextSize = 16,
+    Text = "  GB", TextColor3 = TEXT, TextSize = 16,
     Font = Enum.Font.SourceSansBold, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 2,
 }, main)
 do
@@ -952,6 +1068,20 @@ local capsLabel = mk("TextLabel", {
     TextSize = 10, Font = Enum.Font.SourceSans, TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, ZIndex = 2,
 }, main)
+
+local polyButton = mk("TextButton", {
+    Position = UDim2.new(1, -198, 0, 3), Size = UDim2.fromOffset(32, 30),
+    BackgroundColor3 = GREEN, BorderSizePixel = 0, Text = "P", TextColor3 = TEXT,
+    TextSize = 14, Font = Enum.Font.SourceSansBold, ZIndex = 3,
+}, main)
+corner(polyButton, 7)
+
+local testButton = mk("TextButton", {
+    Position = UDim2.new(1, -160, 0, 3), Size = UDim2.fromOffset(32, 30),
+    BackgroundColor3 = PANEL2, BorderSizePixel = 0, Text = "T", TextColor3 = TEXT,
+    TextSize = 14, Font = Enum.Font.SourceSansBold, ZIndex = 3,
+}, main)
+corner(testButton, 7)
 
 local remoteButton = mk("TextButton", {
     Position = UDim2.new(1, -122, 0, 3), Size = UDim2.fromOffset(74, 30),
@@ -1035,6 +1165,12 @@ end
 
 draggable(main, title)
 draggable(mini, mini, function()
+    if (S.test.active or S.positionTest.active or S.action or S.positionAction or S.poly
+        or S.inputLock or S.positionPreview or S.assignMode)
+        and type(S.stopAllTests) == "function" then
+        S.stopAllTests("mini STOP")
+        return
+    end
     mini.Visible = false
     main.Position = mini.Position
     main.Visible = true
@@ -1197,6 +1333,27 @@ local function setupInput()
             local button, count, mode = buttonAt(input.Position)
             if button then
                 local buttonId, className = buttonInfo(button)
+                local viewport = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or nil
+                S.lastButton = { id = buttonId, class = className, button = button,
+                    x = input.Position.X, y = input.Position.Y, at = os.clock(),
+                    viewportX = viewport and math.floor(viewport.X) or 0,
+                    viewportY = viewport and math.floor(viewport.Y) or 0 }
+                if S.assignMode then
+                    S.attackButton = {
+                        id = buttonId, class = className, x = input.Position.X, y = input.Position.Y,
+                        at = os.clock(), button = button,
+                        viewportX = viewport and math.floor(viewport.X) or 0,
+                        viewportY = viewport and math.floor(viewport.Y) or 0,
+                    }
+                    S.assignMode, S.assignUntil = false, nil
+                    say("CAL", string.format(
+                        "assigned id=%s class=%s x=%.0f y=%.0f viewport=%dx%d; role=manual; not_proven",
+                        buttonId, className, input.Position.X, input.Position.Y,
+                        viewport and math.floor(viewport.X) or 0,
+                        viewport and math.floor(viewport.Y) or 0
+                    ))
+                    notify("Кнопка " .. buttonId .. " назначена вручную. Это не доказательство атаки.")
+                end
                 local session = { id = buttonId, class = className, start = os.clock(), logged = false,
                     kind = kind == Enum.UserInputType.Touch and "touch" or "click" }
                 touchSessions[input] = session
@@ -1591,6 +1748,29 @@ local function enemyDist(enemy)
     return math.sqrt((ep.X - pp.X) ^ 2 + (ep.Z - pp.Z) ^ 2)
 end
 
+local function noteHpChange(tracked, oldHP, newHP, at)
+    if not tracked or type(oldHP) ~= "number" or type(newHP) ~= "number" then return end
+    local change = newHP - oldHP
+    if change == 0 then return end
+    tracked.lastHpDelta = change
+    tracked.lastHpAt = at
+    tracked.hpChanges = (tracked.hpChanges or 0) + 1
+    if S.test.active and S.test.targetModel == tracked.model then
+        S.test.lastHP = newHP
+        S.test.lastHpDelta = change
+        S.test.lastHpAt = at
+        if change < 0 then
+            S.test.hpDrops = (S.test.hpDrops or 0) + 1
+            if not S.test.firstHpAt then
+                S.test.firstHpAt = at
+                S.test.firstHpValue = newHP
+                S.test.firstHpFrom = oldHP
+                S.test.firstHpDelta = change
+            end
+        end
+    end
+end
+
 local function clearEnemy(enemy, silent)
     if not enemy then return end
     local present = false
@@ -1646,8 +1826,10 @@ local function bindEnemy(model, humanoid, distance)
         if not S.rec or not enemyByModel[model] then return end
         local old = enemy.lastHP
         enemy.lastHP = newHP
+        noteHpChange(enemy, old, newHP, os.clock())
         if allow("thp", label, 10, 20) then
-            say("THP", string.format("%s hp=%s delta=%s", label, n(newHP), deltaText(newHP - old)))
+            local delta = type(old) == "number" and deltaText(newHP - old) or "?"
+            say("THP", string.format("%s hp=%s delta=%s", label, n(newHP), delta))
         end
     end)))
     addConn(enemy.conns, humanoid.Died:Connect(guard("track-died", function()
@@ -1976,6 +2158,155 @@ local function motionLoop(generation)
     end)
 end
 
+-- Target / test helpers (observation only)
+local function nearestNpc()
+    local best, bestDistance = nil, nil
+    for _, tracked in ipairs(enemies) do
+        if tracked.kind == "npc" and tracked.hum and tracked.hum.Health > 0 then
+            local distance = enemyDist(tracked)
+            if not best then
+                best = tracked
+                bestDistance = distance
+            elseif distance and (not bestDistance or distance < bestDistance) then
+                best = tracked
+                bestDistance = distance
+            end
+        end
+    end
+    return best, bestDistance
+end
+
+local function selectedTarget()
+    if S.targetModel and enemyByModel[S.targetModel] then
+        local tracked = enemyByModel[S.targetModel]
+        if tracked.hum and tracked.hum.Health > 0 then return tracked end
+    end
+    return nearestNpc()
+end
+
+local function resolveActionTarget()
+    if S.targetModel then
+        local tracked = enemyByModel[S.targetModel]
+        if not tracked or tracked.kind ~= "npc" or not tracked.hum or tracked.hum.Health <= 0 then
+            return nil, "выбранная цель потеряна"
+        end
+        return tracked
+    end
+    local tracked = nearestNpc()
+    if not tracked then return nil, "NPC не найден в радиусе " .. RADIUS end
+    return tracked
+end
+
+local function trackedNpcCount()
+    local count = 0
+    for _, tracked in ipairs(enemies) do
+        if tracked.kind == "npc" and tracked.hum and tracked.hum.Health > 0 then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+local function trackedPlayerCount()
+    local count = 0
+    for _, tracked in ipairs(enemies) do
+        if tracked.kind == "player" and tracked.hum and tracked.hum.Health > 0 then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+local function targetMetrics(tracked)
+    if not tracked or not tracked.hum then return nil, nil, nil, nil, nil end
+    local hp = 0
+    pcall(function() hp = tracked.hum.Health end)
+    local distance = enemyDist(tracked)
+    local vertical = nil
+    if currentRoot and tracked.root then
+        local okP, playerPos = pcall(function() return currentRoot.Position end)
+        local okT, targetPos = pcall(function() return tracked.root.Position end)
+        if okP and okT and typeof(playerPos) == "Vector3" and typeof(targetPos) == "Vector3" then
+            vertical = playerPos.Y - targetPos.Y
+        end
+    end
+    local full = nil
+    if distance and vertical then
+        full = math.sqrt(distance * distance + vertical * vertical)
+    end
+    local age = os.clock() - (tracked.lastSample or os.clock())
+    return hp, distance, vertical, age, full
+end
+
+local function targetHpDeltaText(tracked)
+    if not tracked or type(tracked.lastHpDelta) ~= "number" then return nil end
+    local age = os.clock() - (tracked.lastHpAt or os.clock())
+    if age > 8 then return nil end
+    return deltaText(tracked.lastHpDelta), age
+end
+
+local function targetLineText()
+    if not S.rec then return "Цель NPC: запись не начата" end
+    local tracked = selectedTarget()
+    if not tracked then
+        if trackedNpcCount() == 0 then
+            if trackedPlayerCount() > 0 then
+                return "Цель NPC: не найдена (игроки не выбираются)"
+            end
+            return string.format("Цель NPC: не найдена в радиусе %d", RADIUS)
+        end
+        return "Цель NPC: не найдена"
+    end
+    local hp, distance, vertical, _, full = targetMetrics(tracked)
+    local delta = targetHpDeltaText(tracked)
+    return string.format("Цель %s %s d%s dy%s r%s hp%sc%s",
+        tracked.label, tracked.kind,
+        distance and string.format("%.1f", distance) or "?",
+        vertical and string.format("%.1f", vertical) or "?",
+        full and string.format("%.1f", full) or "?",
+        hp and n(hp) or "?",
+        delta and (" Δ" .. delta) or "")
+end
+
+local function nextNpc()
+    local list = {}
+    for _, tracked in ipairs(enemies) do
+        if tracked.kind == "npc" and tracked.hum and tracked.hum.Health > 0 then
+            list[#list + 1] = tracked
+        end
+    end
+    if #list == 0 then return nil end
+    table.sort(list, function(a, b)
+        local da = enemyDist(a) or math.huge
+        local db = enemyDist(b) or math.huge
+        return da < db
+    end)
+    if not S.targetModel then return list[1] end
+    for index, tracked in ipairs(list) do
+        if tracked.model == S.targetModel then
+            return list[(index % #list) + 1]
+        end
+    end
+    return list[1]
+end
+
+local function relevantTagSnapshot()
+    local out = {}
+    for _, tag in ipairs({ "BTN_DOWN", "BTN_UP", "ANIM", "ANIMEND", "REMOTE", "HP", "THP" }) do
+        out[tag] = S.tags[tag] or 0
+    end
+    return out
+end
+
+local function tagDeltaText(snapshot)
+    local parts = {}
+    for _, tag in ipairs({ "BTN_DOWN", "BTN_UP", "ANIM", "ANIMEND", "REMOTE", "HP", "THP" }) do
+        local delta = (S.tags[tag] or 0) - (snapshot[tag] or 0)
+        if delta > 0 then parts[#parts + 1] = tag .. "+" .. delta end
+    end
+    return #parts > 0 and table.concat(parts, ",") or "none"
+end
+
 -- Report and viewer
 local viewer, viewerText, viewerPages, viewerPage = nil, nil, {}, 1
 local viewerScroll, viewerTextLabel, viewerPageLabel, viewerInfo, viewerPrev, viewerNext
@@ -2005,7 +2336,7 @@ end
 local function openViewer(text, info)
     if not viewer then return end
     viewerText = text or ""
-    viewerPages = paginate(viewerText, 110)
+    viewerPages = paginate(viewerText, REPORT_PAGE_LINES)
     viewerInfo.Text = clean(info or "", 220)
     viewer.Visible = true
     showPage(1)
@@ -2017,6 +2348,10 @@ local function closeViewer()
 end
 
 local function tryCopy(text)
+    if #text > CLIP_SAFE_LIMIT then
+        S.clipboardLargeSkips = S.clipboardLargeSkips + 1
+        return false, "too_large"
+    end
     if not setClip then
         caps.clipboardOK = false
         caps.clipboardErr = "setclipboard/toclipboard отсутствуют"
@@ -2149,6 +2484,59 @@ local function buildReport()
         caps.writeOK == true and "успешно" or (caps.writeOK == false and "ошибка" or "не проверялся"),
         caps.writeOK == false and ("; " .. clean(caps.writeErr, 80)) or ""))
     add("[OK] Интерфейс: " .. (caps.gethui and "gethui (скрытый)" or "PlayerGui (fallback)"))
+    add(string.format("[%s] Input injection: %s; только явные одиночные тесты, не при загрузке",
+        caps.inputInjection ~= "none" and "есть" or "НЕТ", caps.inputInjection))
+
+    add("")
+    add("=== Тест атаки и позиции ===")
+    add(targetLineText())
+    add("Геометрия: dXZ — горизонталь, dy — player.Y-target.Y, r — полное 3D-расстояние.")
+    add(string.format("Action candidate: assigned=%s last=%s input=%s; B-ID локален, роль вручную, не доказательство.",
+        S.attackButton and S.attackButton.id or "none",
+        S.lastButton and S.lastButton.id or "none",
+        S.inputBackend and S.inputBackend.name or "none"))
+    add(string.format("Single params: tap=%dms spin_hold=%dms; no_loop; position=one CFrame write",
+        S.tapMs or 80, S.spinHoldMs or 700))
+    if S.inputLock then
+        add("INPUT LOCK: отпускание не подтверждено; повторные действия заблокированы: " ..
+            clean(S.inputLock.reason, 120))
+    end
+    if S.assignMode then add("ASSIGN MODE активен; кнопка ещё не назначена.") end
+    if S.positionPreview then
+        add(string.format("POSITION PREVIEW: %.1f studs, лимит %d; перемещение не выполнено.",
+            S.positionPreview.distance, POSITION_MOVE_LIMIT))
+    end
+    add("input_sent/absence of API error не доказывает срабатывание игровой кнопки.")
+    add("Полигон: " .. clean(S.polyResult, 180) .. "; target=none; no_movement; no_loop.")
+    add(string.format("Future modes: normal=%s spin=%s blessing=%s hold=%s (all off, not connected)",
+        tostring(S.features.normal), tostring(S.features.spin),
+        tostring(S.features.blessing), tostring(S.features.hold)))
+    if S.test.active then
+        add("Тест атаки активен; итоговая сводка ещё не сформирована.")
+    elseif S.test.lastSummary then
+        add(S.test.lastSummary)
+    else
+        add("Тест атаки не запускался.")
+    end
+    if S.positionTest.active then
+        add("Позиционный тест активен; итоговая сводка ещё не сформирована.")
+    elseif S.positionTest.lastSummary then
+        add(S.positionTest.lastSummary)
+    else
+        add("Позиционный тест не запускался; перемещение/полёт не реализованы.")
+    end
+    add("HP и distance — клиентские наблюдения; HP может отображаться с задержкой.")
+    add("first_hp_drop считается от предыдущего наблюдённого HP (не от startHP); любое снижение не доказывает попадание игрока.")
+    add("=== Прототип v1.8 ===")
+    add("Доступно: target HUD и одиночные тесты Normal/Spin/Position — только по явной кнопке, при найденном input backend и назначенной кнопке.")
+    add("Нет непрерывного цикла, blessing, auto-dodge и удержания высоты.")
+    add("Single attack/Spin используют вручную назначенную кнопку и input backend; B-ID не постоянный.")
+    add("Position выполняет один CFrame-тест; серверная приёмка/античит не проверены.")
+    add("Для auto-loop нужны успешные одиночные тесты, данные BTN/ANIM/REMOTE и подтверждение движения.")
+    if S.clipboardLargeSkips > 0 then
+        add(string.format("Крупных копирований отложено (лимит %d байт): %d; используйте страницы/файл.",
+            CLIP_SAFE_LIMIT, S.clipboardLargeSkips))
+    end
 
     add("")
     add("=== Ограничения ===")
@@ -2290,22 +2678,25 @@ do
         corner(b, 8)
         return b
     end
-    local vCopy = action(1, "Копировать", BLUE)
+    local vCopy = action(1, "Копировать стр.", BLUE)
     local vSave = caps.write and action(2, "В файл", PANEL2) or nil
     local vClose = action(actionCount, "Закрыть", DARKRED)
 
     uiConn(viewerPrev.Activated:Connect(guard("v-prev", function() showPage(viewerPage - 1) end)))
     uiConn(viewerNext.Activated:Connect(guard("v-next", function() showPage(viewerPage + 1) end)))
     uiConn(vCopy.Activated:Connect(guard("v-copy", function()
-        local text = viewerText or ""
-        local ok, err = tryCopy(text)
+        local pageText = viewerPages[viewerPage] or ""
+        local ok, err = tryCopy(pageText)
         if ok then
-            viewerInfo.Text = string.format("Скопировано: %d строк, %d КБ", countLines(text),
-                math.max(1, math.floor(#text / 1024)))
+            viewerInfo.Text = string.format("Страница %d/%d скопирована: %d строк, %d КБ",
+                viewerPage, #viewerPages, countLines(pageText),
+                math.max(1, math.floor(#pageText / 1024)))
+        elseif err == "too_large" then
+            viewerInfo.Text = "Страница слишком большая для буфера; используйте «В файл»."
         else
-            local file, saveErr = trySave(text)
-            viewerInfo.Text = file and ("Буфер недоступен (" .. clean(err, 70) .. "). Файл: " .. file)
-                or ("Буфер и файл недоступны (" .. clean(err, 60) .. "; " .. clean(saveErr, 60) .. ")")
+            local file, saveErr = trySave(pageText)
+            viewerInfo.Text = file and ("Буфер недоступен (" .. clean(err, 60) .. "). Страница сохранена: " .. file)
+                or ("Буфер и файл страницы недоступны (" .. clean(err, 50) .. "; " .. clean(saveErr, 50) .. ")")
         end
     end)))
     if vSave then
@@ -2318,7 +2709,7 @@ do
 end
 uiRects[#uiRects + 1] = viewer
 
-local function notify(text, bad)
+notify = function(text, bad)
     S.notify, S.notifyAt, S.notifyBad = redactText(text, 240), os.clock() + 3.5, bad == true
 end
 
@@ -2424,8 +2815,1430 @@ local function setupSession()
 end
 
 local api
+
+local function safeInput(method, x, y)
+    if type(method) ~= "function" then return false, "input method отсутствует" end
+    local pOk, result, err = pcall(method, x, y)
+    if not pOk then return false, tostring(result) end
+    if result == false then
+        return false, tostring(err or "explicit false")
+    end
+    if result == nil then
+        if err ~= nil then return false, tostring(err) end
+        return true -- API without a return value: call completed
+    end
+    if result == true and err == false then
+        return false, "nested explicit false"
+    end
+    return true
+end
+
+local function setInputLock(reason, backend, x, y)
+    S.inputLock = { reason = reason or "release not confirmed", backend = backend,
+        x = x, y = y, at = os.clock() }
+    say("ACT", string.format("input_lock reason=%s x=%s y=%s", tostring(reason), tostring(x), tostring(y)))
+end
+
+local function tryReleaseLock(reason)
+    local lock = S.inputLock
+    if not lock then return true end
+    local ok, err = safeInput(lock.backend and lock.backend.up, lock.x, lock.y)
+    if ok then
+        S.inputLock = nil
+        say("ACT", "release_retry_confirmed reason=" .. tostring(reason or "retry"))
+        notify("Отпускание подтверждено; ввод разблокирован.")
+        return true
+    end
+    say("ACT", "release_retry_failed " .. clean(err, 120))
+    notify("Отпускание всё ещё не подтверждено. Действия заблокированы.", true)
+    return false
+end
+
+local function resolveInputLockForClose()
+    if not S.inputLock then return true end
+    tryReleaseLock("close UI")
+    return S.inputLock == nil
+end
+
+local function releaseAction(action, reason)
+    if not action or not action.down then return true end
+    local ok, err = safeInput(action.backend and action.backend.up, action.x, action.y)
+    action.down = false
+    if ok then
+        say("ACT", "release_confirmed reason=" .. tostring(reason or "stop"))
+        return true
+    end
+    say("ACT", "release_failed " .. clean(err, 120))
+    setInputLock("release failed: " .. clean(err, 80), action.backend, action.x, action.y)
+    notify("Отпускание не подтверждено; действия заблокированы. Нажмите «Повторить отпуск».", true)
+    return false
+end
+
+local function cancelActions(reason)
+    if S.inputLock then tryReleaseLock(reason) end
+    local action = S.action
+    if action then
+        action.cancelled = true
+        if action.down then releaseAction(action, reason) end
+        say("ACT", "cancel kind=" .. tostring(action.kind) .. " reason=" .. tostring(reason or "stop"))
+    end
+    local position = S.positionAction
+    if position then
+        position.cancelled = true
+        say("POSMOVE", "cancel reason=" .. tostring(reason or "stop"))
+    end
+end
+
+local function startAttackTest(mode, targetOverride, source)
+    if not S.rec then notify("Сначала начните запись.", true); return false end
+    if S.poly then notify("Сначала завершите тест на полигоне (STOP).", true); return false end
+    if S.test.active then notify("Тест уже идёт. Сначала завершите его.", true); return false end
+    if mode ~= "normal" and mode ~= "spin" then
+        notify("Выберите режим: Обычная или Spin.", true); return false
+    end
+    source = source or "manual"
+    local target = targetOverride or selectedTarget()
+    if not target or target.kind ~= "npc" or not target.hum or target.hum.Health <= 0 then
+        notify("NPC не найден в радиусе " .. RADIUS .. ". Включите запись и проверьте полигон.", true)
+        return false
+    end
+    local hp, distance, _, _, full = targetMetrics(target)
+    S.targetModel, S.targetLabel, S.targetKind = target.model, target.label, target.kind
+    local test = S.test
+    test.active = true
+    test.mode = mode
+    test.targetModel = target.model
+    test.targetLabel = target.label
+    test.targetKind = target.kind
+    test.startAt = os.clock()
+    test.startHP = hp
+    test.lastHP = hp
+    test.startDist = distance
+    test.startDist3D = full
+    test.startDeaths = S.deaths
+    test.startRoot = currentRoot
+    test.firstHpAt = nil
+    test.firstHpValue = nil
+    test.firstHpFrom = nil
+    test.firstHpDelta = nil
+    test.hpDrops = 0
+    test.lastHpAt = nil
+    test.lastHpDelta = nil
+    test.endAt = nil
+    test.endHP = nil
+    test.endDist = nil
+    test.endDist3D = nil
+    test.reason = ""
+    test.startTags = relevantTagSnapshot()
+    say("TEST", string.format(
+        "start mode=%s source=%s target=%s kind=%s dXZ=%s r=%s hp=%s client=1; hostility=unknown; no_loop",
+        mode, source, target.label, target.kind,
+        distance and string.format("%.1f", distance) or "?",
+        full and string.format("%.1f", full) or "?",
+        hp and n(hp) or "?"
+    ))
+    if S.hideTestPanel then pcall(S.hideTestPanel) end
+    if source == "single" then
+        notify("Одиночный тест " .. (mode == "spin" and "Spin" or "Normal") ..
+            ": будет отправлен один ввод; срабатывание не гарантировано.")
+    else
+        notify("Тест " .. (mode == "spin" and "Spin" or "обычной атаки") ..
+            " начат. Это окно наблюдения; ввод выполняете вы вручную.")
+    end
+    return true
+end
+
+local function stopAttackTest(reason)
+    local test = S.test
+    if not test.active then return false end
+    cancelActions(reason or "stop attack")
+    local target = test.targetModel and enemyByModel[test.targetModel] or nil
+    local endHP = test.lastHP
+    local endDist = nil
+    local endDist3D = nil
+    if target and target.hum then
+        local measuredHP, measuredDist, _, _, measured3D = targetMetrics(target)
+        if type(measuredHP) == "number" then endHP = measuredHP end
+        endDist = measuredDist
+        endDist3D = measured3D
+    end
+    local now = os.clock()
+    local duration = test.startAt and math.floor((now - test.startAt) * 1000 + 0.5) or 0
+    local firstDelay = test.firstHpAt and test.startAt and math.floor((test.firstHpAt - test.startAt) * 1000 + 0.5) or nil
+    local hpDelta = nil
+    if type(test.startHP) == "number" and type(endHP) == "number" then
+        hpDelta = endHP - test.startHP
+    end
+    test.active = false
+    test.endAt = now
+    test.endHP = endHP
+    test.endDist = endDist
+    test.endDist3D = endDist3D
+    test.reason = reason or "manual"
+    test.lastHP = endHP
+    local firstDrop = "not observed"
+    if firstDelay then
+        firstDrop = string.format("+%dms from start from=%s to=%s delta=%s",
+            firstDelay,
+            test.firstHpFrom and n(test.firstHpFrom) or "?",
+            test.firstHpValue and n(test.firstHpValue) or "?",
+            test.firstHpDelta and deltaText(test.firstHpDelta) or "?")
+    end
+    local summary = string.format(
+        "TEST mode=%s target=%s kind=%s reason=%s window=%dms dXZ_start=%s dXZ_end=%s r_start=%s r_end=%s hp_start=%s hp_end=%s hp_delta=%s first_hp_drop=%s hp_drops=%d tags=%s",
+        test.mode, test.targetLabel, test.targetKind, test.reason, duration,
+        test.startDist and string.format("%.1f", test.startDist) or "?",
+        endDist and string.format("%.1f", endDist) or "?",
+        test.startDist3D and string.format("%.1f", test.startDist3D) or "?",
+        endDist3D and string.format("%.1f", endDist3D) or "?",
+        test.startHP and n(test.startHP) or "?",
+        endHP and n(endHP) or "?",
+        hpDelta and deltaText(hpDelta) or "?",
+        firstDrop, test.hpDrops or 0,
+        tagDeltaText(test.startTags)
+    )
+    test.lastSummary = summary
+    say("TEST", "stop " .. summary)
+    notify("Тест завершён: " .. test.reason .. ". HP/дистанция — клиентские наблюдения.", false)
+    return true
+end
+
+local function positionError(tracked)
+    if not tracked then return nil end
+    local _, _, vertical = targetMetrics(tracked)
+    if not vertical then return nil end
+    return vertical - (S.positionTest.height or 0), vertical
+end
+
+local function startPositionTest(targetOverride, source)
+    if not S.rec then notify("Сначала начните запись.", true); return false end
+    if S.poly then notify("Сначала завершите тест на полигоне (STOP).", true); return false end
+    if S.positionTest.active then notify("Позиционный тест уже включён.", true); return false end
+    source = source or "manual"
+    local target = targetOverride or selectedTarget()
+    if not target or target.kind ~= "npc" or not target.hum or target.hum.Health <= 0 then
+        notify("NPC не найден в радиусе " .. RADIUS .. ". Включите запись и проверьте полигон.", true)
+        return false
+    end
+    if not currentRoot then notify("RootPart не найден; позиция недоступна.", true); return false end
+    local _, distance, _, _, full = targetMetrics(target)
+    S.targetModel, S.targetLabel, S.targetKind = target.model, target.label, target.kind
+    local position = S.positionTest
+    position.active = true
+    position.targetModel = target.model
+    position.targetLabel = target.label
+    position.startAt = os.clock()
+    position.startDist = distance
+    position.startDist3D = full
+    position.startDeaths = S.deaths
+    position.startRoot = currentRoot
+    local err, vertical = positionError(target)
+    position.startDY = vertical
+    say("POS", string.format(
+        "start source=%s target=%s kind=%s desired_h=%s dXZ=%s dY=%s r=%s err=%s; movement=%s",
+        source, target.label, target.kind, n(position.height),
+        distance and string.format("%.1f", distance) or "?",
+        vertical and string.format("%.1f", vertical) or "?",
+        full and string.format("%.1f", full) or "?",
+        err and string.format("%.1f", err) or "?",
+        source == "single" and "follows_one_shot" or "none_observation"
+    ))
+    if S.hideTestPanel then pcall(S.hideTestPanel) end
+    if source == "single" then
+        notify("Позиционный тест: один CFrame-тест. STOP не отменяет уже выполненное перемещение.")
+    else
+        notify("Позиционный тест включён: только наблюдение, скрипт не перемещает.")
+    end
+    return true
+end
+
+local function stopPositionTest(reason)
+    local position = S.positionTest
+    if not position.active then return false end
+    cancelActions(reason or "stop position")
+    local target = position.targetModel and enemyByModel[position.targetModel] or nil
+    local distance, full = nil, nil
+    local err, vertical = positionError(target)
+    if target then
+        local _, measuredDist, _, _, measured3D = targetMetrics(target)
+        distance, full = measuredDist, measured3D
+    end
+    local now = os.clock()
+    local duration = position.startAt and math.floor((now - position.startAt) * 1000 + 0.5) or 0
+    position.active = false
+    position.endDist3D = full
+    local summary = string.format(
+        "POS target=%s desired_h=%s reason=%s window=%dms dXZ_start=%s dXZ_end=%s dY_start=%s dY_end=%s r_start=%s r_end=%s err_end=%s",
+        position.targetLabel, n(position.height), reason or "manual", duration,
+        position.startDist and string.format("%.1f", position.startDist) or "?",
+        distance and string.format("%.1f", distance) or "?",
+        position.startDY and string.format("%.1f", position.startDY) or "?",
+        vertical and string.format("%.1f", vertical) or "?",
+        position.startDist3D and string.format("%.1f", position.startDist3D) or "?",
+        full and string.format("%.1f", full) or "?",
+        err and string.format("%.1f", err) or "?"
+    )
+    position.lastSummary = summary
+    say("POS", "stop " .. summary)
+    notify("Позиционный тест выключен: " .. (reason or "manual"))
+    return true
+end
+
+local function samplePosition()
+    if not S.positionTest.active then notify("Позиционный тест не включён.", true); return end
+    local target = S.positionTest.targetModel and enemyByModel[S.positionTest.targetModel] or nil
+    if not target then notify("Цель потеряна.", true); return end
+    local _, distance, vertical, _, full = targetMetrics(target)
+    local err = positionError(target)
+    say("POS", string.format(
+        "sample target=%s desired_h=%s dXZ=%s dY=%s r=%s err=%s",
+        target.label, n(S.positionTest.height),
+        distance and string.format("%.1f", distance) or "?",
+        vertical and string.format("%.1f", vertical) or "?",
+        full and string.format("%.1f", full) or "?",
+        err and string.format("%.1f", err) or "?"
+    ))
+end
+
+local function beginAssignMode()
+    if not S.rec then notify("Сначала начните запись.", true); return end
+    if S.inputLock then notify("Сначала подтвердите отпускание ввода.", true); return end
+    if S.test.active or S.action or S.positionTest.active or S.positionAction or S.poly then
+        notify("Сначала завершите активный тест.", true); return
+    end
+    S.assignMode = true
+    S.assignUntil = os.clock() + ASSIGN_TIMEOUT
+    S.positionPreview = nil
+    if S.hideTestPanel then pcall(S.hideTestPanel) end
+    if S.hidePolygonPanel then pcall(S.hidePolygonPanel) end
+    say("CAL", string.format("assign_mode on timeout=%ds panel_hidden=1", ASSIGN_TIMEOUT))
+    notify("Режим назначения: нажмите игровую кнопку атаки. Нажатия на панели игнорируются.")
+end
+
+local function validateAttackButton()
+    local button = S.attackButton
+    if not button or not button.button then return false, "кнопка не назначена" end
+    local okParent, parent = pcall(function() return button.button.Parent end)
+    if not okParent or not parent then return false, "кнопка исчезла" end
+    local okVisible, visible = pcall(function() return button.button.Visible end)
+    if not okVisible or not visible or not visibleChain(button.button) then
+        return false, "кнопка скрыта"
+    end
+    local viewport = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or nil
+    if viewport and (math.floor(viewport.X) ~= button.viewportX or math.floor(viewport.Y) ~= button.viewportY) then
+        return false, "размер/ориентация экрана изменились"
+    end
+    local okRect, pos, size = pcall(function()
+        return button.button.AbsolutePosition, button.button.AbsoluteSize
+    end)
+    if not okRect or typeof(pos) ~= "Vector2" or typeof(size) ~= "Vector2" then
+        return false, "координаты кнопки недоступны"
+    end
+    if button.x < pos.X or button.x > pos.X + size.X or button.y < pos.Y or button.y > pos.Y + size.Y then
+        return false, "координаты устарели"
+    end
+    local currentId = buttonInfo(button.button)
+    if currentId ~= button.id then return false, "B-ID изменился" end
+    return true
+end
+
+local function runSingleAttack(kind)
+    if not S.rec then notify("Сначала начните запись.", true); return end
+    if S.assignMode then notify("Сначала завершите режим назначения кнопки.", true); return end
+    if S.inputLock then notify("Отпускание ввода не подтверждено. Нажмите «Повторить отпуск».", true); return end
+    if S.poly then notify("Сначала завершите тест на полигоне (STOP).", true); return end
+    if S.test.active then notify("Сначала завершите текущий тест.", true); return end
+    if S.action or S.positionAction then notify("Другое действие уже выполняется.", true); return end
+    local backend = S.inputBackend
+    if not backend then
+        notify("Ввод недоступен: " .. (S.inputBackendWhy ~= "" and S.inputBackendWhy or "backend не найден"), true)
+        return
+    end
+    local button = S.attackButton
+    if not button then notify("Сначала назначьте кнопку атаки.", true); return end
+    local valid, validationReason = validateAttackButton()
+    if not valid then
+        S.attackButton = nil
+        say("CAL", "validation_failed before_start " .. clean(validationReason, 100))
+        notify("Кнопка/координаты устарели: " .. tostring(validationReason) .. ". Назначьте заново.", true)
+        return
+    end
+    if kind == "spin" and not backend.hold then
+        notify("Backend не поддерживает удержание/отпускание.", true); return
+    end
+    if kind ~= "spin" and not backend.click and not backend.hold then
+        notify("Backend не поддерживает клик.", true); return
+    end
+    local target, targetReason = resolveActionTarget()
+    if not target then
+        notify("Цель: " .. tostring(targetReason or "NPC не найден"), true); return
+    end
+    S.positionPreview = nil
+    if not startAttackTest(kind, target, "single") then return end
+    setCollapsed(true)
+    local action = {
+        kind = kind, cancelled = false, down = false,
+        x = button.x, y = button.y, backend = backend,
+        buttonId = button.id, startedAt = os.clock(),
+    }
+    S.action = action
+    say("ACT", string.format(
+        "single_start kind=%s btn=%s class=%s backend=%s x=%.0f y=%.0f; no_loop",
+        kind, button.id, button.class, backend.name, button.x, button.y
+    ))
+    task.spawn(function()
+        task.wait(0.15)
+        if action.cancelled or not S.rec or S.closed or not S.test.active then
+            action.cancelled = true
+            if S.action == action then S.action = nil end
+            return
+        end
+        local validNow, validWhy = validateAttackButton()
+        if not validNow then
+            S.attackButton = nil
+            say("CAL", "validation_failed before_input " .. clean(validWhy, 100))
+            notify("Кнопка/координаты изменились: " .. tostring(validWhy) .. ". Назначьте заново.", true)
+            if S.action == action then S.action = nil end
+            if S.test.active then stopAttackTest("button stale") end
+            return
+        end
+        local locked = S.test.targetModel and enemyByModel[S.test.targetModel] or nil
+        if not locked or not locked.hum or locked.hum.Health <= 0 then
+            say("ACT", "abort target_lost_before_input")
+            if S.action == action then S.action = nil end
+            if S.test.active then stopAttackTest("target lost") end
+            return
+        end
+        local ok, err
+        if kind == "spin" then
+            ok, err = safeInput(backend.down, action.x, action.y)
+            if ok then
+                action.down = true
+                task.wait(math.max(0.1, (S.spinHoldMs or 700) / 1000))
+                if action.cancelled then
+                    if action.down then releaseAction(action, "spin cancelled") end
+                    if S.action == action then S.action = nil end
+                    return
+                end
+                local released, releaseErr = releaseAction(action, "spin release")
+                if released then
+                    say("ACT", string.format("spin_released held=%dms", S.spinHoldMs or 700))
+                else
+                    say("ACT", "spin_release_failed " .. clean(releaseErr, 120))
+                    notify("Spin: отпускание не подтверждено; действия заблокированы.", true)
+                    if S.test.active then stopAttackTest("input release failed") end
+                    if S.action == action then S.action = nil end
+                    return
+                end
+            end
+        else
+            if backend.hold then
+                ok, err = safeInput(backend.down, action.x, action.y)
+                if ok then
+                    action.down = true
+                    task.wait(math.max(0.03, (S.tapMs or 80) / 1000))
+                    if not action.cancelled then
+                        local released, releaseErr = releaseAction(action, "tap release")
+                        if released then
+                            say("ACT", string.format("tap_released held=%dms", S.tapMs or 80))
+                        else
+                            ok, err = false, releaseErr
+                        end
+                    end
+                end
+            elseif backend.click then
+                ok, err = safeInput(backend.click, action.x, action.y)
+            end
+        end
+        if action.cancelled or S.closed then
+            if action.down then releaseAction(action, "cancelled after input") end
+            if S.action == action then S.action = nil end
+            return
+        end
+        if not ok then
+            say("ACT", "input_failed kind=" .. tostring(kind) .. " " .. clean(err, 120))
+            notify("Одиночный тест: ввод/отпускание не подтверждены; см. ACT.", true)
+            if S.test.active then stopAttackTest("input failed") end
+            if S.action == action then S.action = nil end
+            return
+        end
+        say("ACT", "input_sent kind=" .. tostring(kind) .. "; activation=unverified")
+        notify("Ввод отправлен без ошибки, но срабатывание кнопки не подтверждено.")
+        task.wait(2.0)
+        if action.cancelled then
+            if action.down then releaseAction(action, "cancelled observation") end
+            if S.action == action then S.action = nil end
+            return
+        end
+        if S.action == action then S.action = nil end
+        if S.test.active then stopAttackTest("single action") end
+    end)
+end
+
+local function clearPositionPreview(reason)
+    if S.positionPreview then
+        S.positionPreview = nil
+        say("POSPREVIEW", "clear reason=" .. tostring(reason or "manual"))
+    end
+end
+
+local function runSinglePosition()
+    if not S.rec then notify("Сначала начните запись.", true); return end
+    if S.assignMode then notify("Сначала завершите режим назначения кнопки.", true); return end
+    if S.inputLock then notify("Отпускание ввода не подтверждено; действие заблокировано.", true); return end
+    if S.poly then notify("Сначала завершите тест на полигоне (STOP).", true); return end
+    if S.test.active or S.positionTest.active then notify("Сначала завершите текущий тест.", true); return end
+    if S.action or S.positionAction then notify("Другое действие уже выполняется.", true); return end
+    local preview = S.positionPreview
+    if preview then
+        if os.clock() - preview.at > POSITION_PREVIEW_TIMEOUT then
+            clearPositionPreview("preview timeout")
+            notify("Предпросмотр позиции устарел. Нажмите «1 позиция» заново.", true)
+            return
+        end
+        if S.targetModel ~= preview.targetModel then
+            clearPositionPreview("target changed")
+            notify("Цель изменилась после предпросмотра. Назначьте и проверьте заново.", true)
+            return
+        end
+        if currentRoot ~= preview.root or currentHum ~= preview.hum or not currentHum or currentHum.Health <= 0
+            or S.deaths > preview.startDeaths then
+            clearPositionPreview("character/root changed")
+            notify("Персонаж/root изменились после предпросмотра. Повторите предпросмотр.", true)
+            return
+        end
+        local liveTarget = preview.targetModel and enemyByModel[preview.targetModel] or nil
+        if not liveTarget or liveTarget.kind ~= "npc" or not liveTarget.hum or liveTarget.hum.Health <= 0 or not liveTarget.root then
+            clearPositionPreview("target lost")
+            notify("Выбранная цель потеряна; другого NPC не подставляю. Назначьте цель заново.", true)
+            return
+        end
+        local okRoot, rootPos = pcall(function() return currentRoot.Position end)
+        local okTarget, targetPos = pcall(function() return liveTarget.root.Position end)
+        if not okRoot or not okTarget or typeof(rootPos) ~= "Vector3" or typeof(targetPos) ~= "Vector3" then
+            clearPositionPreview("position unavailable")
+            notify("Позиция недоступна; перемещение отменено.", true)
+            return
+        end
+        if (rootPos - preview.rootPos).Magnitude > POSITION_ROOT_SLOP then
+            clearPositionPreview("root moved")
+            notify("Вы переместились после предпросмотра. Повторите предпросмотр.", true)
+            return
+        end
+        if (targetPos - preview.targetPos).Magnitude > POSITION_TARGET_SLOP then
+            clearPositionPreview("target moved")
+            notify("Цель сдвинулась после предпросмотра. Повторите предпросмотр.", true)
+            return
+        end
+        if S.positionTest.height ~= preview.height then
+            clearPositionPreview("height changed")
+            notify("Высота изменилась после предпросмотра. Повторите предпросмотр.", true)
+            return
+        end
+        local desiredPos = Vector3.new(targetPos.X, targetPos.Y + preview.height, targetPos.Z)
+        local distance = (desiredPos - rootPos).Magnitude
+        if distance > POSITION_MOVE_LIMIT then
+            clearPositionPreview("distance limit")
+            notify(string.format("Перемещение %.1f > лимита %d. Предпросмотр отменён.", distance, POSITION_MOVE_LIMIT), true)
+            return
+        end
+        if not startPositionTest(liveTarget, "single") then return end
+        setCollapsed(true)
+        clearPositionPreview("confirmed")
+        local action = { cancelled = false, startedAt = os.clock(), targetModel = preview.targetModel,
+            targetPos = targetPos, rootRef = currentRoot, humRef = currentHum, rootPos = rootPos,
+            startDeaths = S.deaths, previewDistance = distance }
+        S.positionAction = action
+        say("POSMOVE", string.format(
+            "confirmed one_shot distance=%.1f limit=%d; STOP не отменяет уже выполненное; fall/server_return possible",
+            distance, POSITION_MOVE_LIMIT
+        ))
+        task.spawn(function()
+            task.wait(0.15)
+            if action.cancelled or not S.rec or S.closed or not S.positionTest.active then
+                action.cancelled = true
+                if S.positionAction == action then S.positionAction = nil end
+                return
+            end
+            local liveNow = action.targetModel and enemyByModel[action.targetModel] or nil
+            if not liveNow or liveNow.kind ~= "npc" or not liveNow.hum or liveNow.hum.Health <= 0 or not liveNow.root
+                or S.targetModel ~= action.targetModel then
+                say("POSMOVE", "abort target_lost_or_changed_before_move")
+                if S.positionAction == action then S.positionAction = nil end
+                if S.positionTest.active then stopPositionTest("target lost") end
+                return
+            end
+            if currentRoot ~= action.rootRef or currentHum ~= action.humRef or not currentHum
+                or currentHum.Health <= 0 or S.deaths > action.startDeaths then
+                say("POSMOVE", "abort character_or_root_changed_before_move")
+                if S.positionAction == action then S.positionAction = nil end
+                if S.positionTest.active then stopPositionTest("character changed") end
+                return
+            end
+            if action.cancelled then
+                if S.positionAction == action then S.positionAction = nil end
+                return
+            end
+            local okTarget, targetPos = pcall(function() return liveNow.root.Position end)
+            local okBefore, before = pcall(function() return currentRoot.Position end)
+            if not okTarget or not okBefore or typeof(targetPos) ~= "Vector3" or typeof(before) ~= "Vector3" then
+                say("POSMOVE", "abort position_unavailable")
+                if S.positionAction == action then S.positionAction = nil end
+                if S.positionTest.active then stopPositionTest("position unavailable") end
+                return
+            end
+            if (targetPos - action.targetPos).Magnitude > POSITION_TARGET_SLOP then
+                say("POSMOVE", "abort target_moved_before_move")
+                if S.positionAction == action then S.positionAction = nil end
+                if S.positionTest.active then stopPositionTest("target moved") end
+                return
+            end
+            if (before - action.rootPos).Magnitude > POSITION_ROOT_SLOP then
+                say("POSMOVE", "abort root_moved_before_move")
+                if S.positionAction == action then S.positionAction = nil end
+                if S.positionTest.active then stopPositionTest("root moved") end
+                return
+            end
+            local desiredPos = Vector3.new(targetPos.X, targetPos.Y + (S.positionTest.height or 0), targetPos.Z)
+            local distance = (desiredPos - before).Magnitude
+            if distance > POSITION_MOVE_LIMIT then
+                say("POSMOVE", string.format("abort distance %.1f > limit %d", distance, POSITION_MOVE_LIMIT))
+                if S.positionAction == action then S.positionAction = nil end
+                if S.positionTest.active then stopPositionTest("distance limit") end
+                return
+            end
+            local probeOk, probeErr = pcall(function() currentRoot.CFrame = currentRoot.CFrame end)
+            if not probeOk then
+                say("POSMOVE", "cframe_write_blocked " .. clean(probeErr, 120))
+                notify("CFrame-запись недоступна; позиционный тест не выполнен.", true)
+                if S.positionAction == action then S.positionAction = nil end
+                if S.positionTest.active then stopPositionTest("cframe write blocked") end
+                return
+            end
+            local desired = CFrame.new(desiredPos) * currentRoot.CFrame.Rotation
+            say("POSMOVE", string.format(
+                "before x=%.1f y=%.1f z=%.1f -> desired x=%.1f y=%.1f z=%.1f height=%s dist=%.1f",
+                before.X, before.Y, before.Z, desiredPos.X, desiredPos.Y, desiredPos.Z,
+                n(S.positionTest.height), distance
+            ))
+            local ok, err = pcall(function() currentRoot.CFrame = desired end)
+            say("POSMOVE", string.format("write_result ok=%s err=%s", tostring(ok), clean(err, 100)))
+            if not ok then notify("CFrame-запись вернула ошибку; см. POSMOVE.", true) end
+            task.wait(0.8)
+            local after
+            local okAfter, afterValue = pcall(function() return currentRoot.Position end)
+            if okAfter and typeof(afterValue) == "Vector3" then after = afterValue end
+            if after then
+                local dx, dz = after.X - targetPos.X, after.Z - targetPos.Z
+                local dXZ = math.sqrt(dx * dx + dz * dz)
+                local dy = after.Y - targetPos.Y
+                local r = math.sqrt(dXZ * dXZ + dy * dy)
+                say("POSMOVE", string.format(
+                    "after x=%.1f y=%.1f z=%.1f dXZ=%.1f dy=%.1f r=%.1f; server_acceptance=unverified; fall/server_return_possible",
+                    after.X, after.Y, after.Z, dXZ, dy, r
+                ))
+            else
+                say("POSMOVE", "after position unavailable")
+            end
+            if S.positionAction == action then S.positionAction = nil end
+            if S.positionTest.active then stopPositionTest("single move") end
+        end)
+        return
+    end
+    if not currentRoot or not currentHum or currentHum.Health <= 0 then
+        notify("Персонаж/root недоступны.", true); return
+    end
+    local target, targetReason = resolveActionTarget()
+    if not target or target.kind ~= "npc" or not target.root then
+        notify("Цель: " .. tostring(targetReason or "NPC не найден"), true); return
+    end
+    local okRoot, rootPos = pcall(function() return currentRoot.Position end)
+    local okTarget, targetPos = pcall(function() return target.root.Position end)
+    if not okRoot or not okTarget or typeof(rootPos) ~= "Vector3" or typeof(targetPos) ~= "Vector3" then
+        notify("Позиция недоступна.", true); return
+    end
+    local desiredPos = Vector3.new(targetPos.X, targetPos.Y + (S.positionTest.height or 0), targetPos.Z)
+    local distance = (desiredPos - rootPos).Magnitude
+    if distance > POSITION_MOVE_LIMIT then
+        notify(string.format("Перемещение %.1f > лимита %d. Уменьшите высоту/смените цель.", distance, POSITION_MOVE_LIMIT), true)
+        return
+    end
+    S.targetModel, S.targetLabel, S.targetKind = target.model, target.label, target.kind
+    S.positionPreview = {
+        targetModel = target.model, targetLabel = target.label, target = target,
+        root = currentRoot, hum = currentHum, rootPos = rootPos, targetPos = targetPos,
+        height = S.positionTest.height or 0, distance = distance,
+        startDeaths = S.deaths, at = os.clock(),
+    }
+    say("POSPREVIEW", string.format(
+        "target=%s root x=%.1f y=%.1f z=%.1f target x=%.1f y=%.1f z=%.1f height=%s distance=%.1f limit=%d",
+        target.label, rootPos.X, rootPos.Y, rootPos.Z, targetPos.X, targetPos.Y, targetPos.Z,
+        n(S.positionTest.height), distance, POSITION_MOVE_LIMIT
+    ))
+    notify(string.format(
+        "Предпросмотр: %.1f studs (лимит %d). Нажмите «Подтвердить %.0f». STOP не отменяет уже выполненное; возможно падение/возврат сервером.",
+        distance, POSITION_MOVE_LIMIT, distance))
+end
+
+local function cancelPoly(reason)
+    local poly = S.poly
+    if not poly then return false end
+    poly.cancelled = true
+    if poly.down then releaseAction(poly, reason or "poly stop") end
+    poly.active = false
+    S.polyResult = "Полигон: остановлено (" .. tostring(reason or "STOP") .. ")" ..
+        (S.inputLock and "; INPUT LOCK" or "; отпускание подтверждено")
+    say("POLY", "stop reason=" .. tostring(reason or "STOP") ..
+        "; input_lock=" .. tostring(S.inputLock ~= nil))
+    S.poly = nil
+    notify(S.polyResult, S.inputLock ~= nil)
+    return true
+end
+
+local function runPolygonAttack(kind)
+    if not S.rec then notify("Сначала начните запись.", true); return end
+    if S.assignMode then notify("Сначала завершите режим назначения кнопки.", true); return end
+    if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
+    if S.test.active or S.action or S.positionTest.active or S.positionAction or S.poly then
+        notify("Сначала завершите активный тест.", true); return
+    end
+    if kind ~= "normal" and kind ~= "spin" then return end
+    local backend = S.inputBackend
+    if not backend then notify("Input: none — ввод недоступен.", true); return end
+    local button = S.attackButton
+    if not button then notify("Сначала назначьте кнопку атаки.", true); return end
+    local valid, why = validateAttackButton()
+    if not valid then
+        S.attackButton = nil
+        notify("Кнопка/координаты устарели: " .. tostring(why) .. ". Назначьте заново.", true)
+        return
+    end
+    if kind == "spin" and not backend.hold then notify("Backend не поддерживает hold.", true); return end
+    if kind ~= "spin" and not backend.click and not backend.hold then notify("Backend не поддерживает click.", true); return end
+    local poly = { active = true, kind = kind, cancelled = false, down = false,
+        backend = backend, x = button.x, y = button.y, buttonId = button.id,
+        startDeaths = S.deaths, startRoot = currentRoot, startedAt = os.clock() }
+    S.poly = poly
+    S.polyResult = (kind == "spin" and "Spin" or "Обычная") .. ": выполняется..."
+    say("POLY", string.format("start kind=%s btn=%s backend=%s; target=none; no_movement; one_action",
+        kind, button.id, backend.name))
+    if S.hidePolygonPanel then pcall(S.hidePolygonPanel) end
+    setCollapsed(true)
+    task.spawn(function()
+        task.wait(0.15)
+        if poly.cancelled or not S.rec or S.closed or S.poly ~= poly then
+            if S.poly == poly then S.poly = nil end
+            return
+        end
+        local validNow, validWhy = validateAttackButton()
+        if not validNow then
+            S.attackButton = nil
+            S.polyResult = "Ошибка: кнопка устарела (" .. tostring(validWhy) .. ")"
+            say("POLY", "validation_failed " .. clean(validWhy, 100))
+            S.poly = nil
+            if not S.closed and S.openPolygonPanel then pcall(S.openPolygonPanel) end
+            return
+        end
+        if kind == "spin" then
+            local ok, err = safeInput(backend.down, poly.x, poly.y)
+            if ok then
+                poly.down = true
+                task.wait(math.max(0.1, (S.spinHoldMs or 700) / 1000))
+                if poly.cancelled then
+                    if poly.down then releaseAction(poly, "poly spin cancelled") end
+                    if S.poly == poly then S.poly = nil end
+                    return
+                end
+                local released, releaseErr = releaseAction(poly, "poly spin release")
+                if not released then
+                    S.polyResult = "Spin: ошибка отпускания; INPUT LOCK"
+                    say("POLY", "release_failed " .. clean(releaseErr, 120))
+                elseif ok then
+                    S.polyResult = "Spin: ввод отправлен без ошибки; попадание НЕ подтверждено"
+                    say("POLY", "input_sent kind=spin; activation=unverified")
+                end
+            else
+                S.polyResult = "Spin: ошибка ввода: " .. clean(err, 120)
+                say("POLY", "input_failed " .. clean(err, 120))
+            end
+        else
+            local ok, err
+            if backend.hold then
+                ok, err = safeInput(backend.down, poly.x, poly.y)
+                if ok then
+                    poly.down = true
+                    task.wait(math.max(0.03, (S.tapMs or 80) / 1000))
+                    if not poly.cancelled then
+                        local released, releaseErr = releaseAction(poly, "poly tap release")
+                        if not released then
+                            S.polyResult = "Обычная: ошибка отпускания; INPUT LOCK"
+                            say("POLY", "release_failed " .. clean(releaseErr, 120))
+                        elseif ok then
+                            S.polyResult = "Обычная: ввод отправлен без ошибки; попадание НЕ подтверждено"
+                            say("POLY", "input_sent kind=normal; activation=unverified")
+                        end
+                    end
+                else
+                    S.polyResult = "Обычная: ошибка ввода: " .. clean(err, 120)
+                    say("POLY", "input_failed " .. clean(err, 120))
+                end
+            elseif backend.click then
+                ok, err = safeInput(backend.click, poly.x, poly.y)
+                if ok then
+                    S.polyResult = "Обычная: ввод отправлен без ошибки; попадание НЕ подтверждено"
+                    say("POLY", "input_sent kind=normal; activation=unverified")
+                else
+                    S.polyResult = "Обычная: ошибка ввода: " .. clean(err, 120)
+                    say("POLY", "input_failed " .. clean(err, 120))
+                end
+            end
+        end
+        poly.active = false
+        poly.down = false
+        if S.poly == poly then S.poly = nil end
+        say("POLY", "done kind=" .. tostring(kind) .. "; result=" .. clean(S.polyResult, 140))
+        notify(S.polyResult, S.inputLock ~= nil)
+        if not S.closed and S.openPolygonPanel then pcall(S.openPolygonPanel) end
+    end)
+end
+
+local function stopAllTests(reason)
+    local hadPoly = S.poly ~= nil
+    cancelActions(reason or "big stop")
+    if S.poly then cancelPoly(reason or "big stop") end
+    local had = S.test.active or S.positionTest.active or S.action or S.positionAction
+        or S.inputLock or hadPoly
+    if S.test.active then stopAttackTest(reason or "big stop") end
+    if S.positionTest.active then stopPositionTest(reason or "big stop") end
+    S.features.normal, S.features.spin, S.features.blessing, S.features.hold = false, false, false, false
+    S.assignMode, S.assignUntil, S.positionPreview = false, nil, nil
+    if S.inputLock then
+        say("TEST", "all_stop_with_input_lock reason=" .. tostring(reason or "manual"))
+        notify("Действия остановлены, но отпускание ввода НЕ подтверждено. Нажмите «Повторить отпуск».", true)
+    elseif had then
+        say("TEST", "all_stop reason=" .. tostring(reason or "manual") .. "; future_modes=off")
+        notify("Активные действия остановлены; автоцикл не включён.")
+    else
+        notify("Активные действия уже выключены.")
+    end
+end
+S.stopAllTests = stopAllTests
+
+local function monitorTests()
+    if S.test.active then
+        if not S.rec then
+            stopAttackTest("recording stopped")
+        elseif S.deaths > (S.test.startDeaths or 0) then
+            stopAttackTest("player died")
+        elseif S.test.startRoot and currentRoot ~= S.test.startRoot then
+            stopAttackTest("character changed")
+        else
+            local target = S.test.targetModel and enemyByModel[S.test.targetModel] or nil
+            if not target or not target.hum or target.hum.Health <= 0 then
+                stopAttackTest("target lost")
+            end
+        end
+    end
+    if S.positionTest.active then
+        if not S.rec then
+            stopPositionTest("recording stopped")
+        elseif S.deaths > (S.positionTest.startDeaths or S.deaths) then
+            stopPositionTest("player died")
+        elseif S.positionTest.startRoot and currentRoot ~= S.positionTest.startRoot then
+            stopPositionTest("character changed")
+        elseif not currentRoot then
+            stopPositionTest("root lost")
+        else
+            local target = S.positionTest.targetModel and enemyByModel[S.positionTest.targetModel] or nil
+            if not target or not target.hum or target.hum.Health <= 0 then
+                stopPositionTest("target lost")
+            end
+        end
+    end
+    if S.poly then
+        local poly = S.poly
+        if not S.rec then
+            cancelPoly("recording stopped")
+        elseif S.closed or S.deaths > (poly.startDeaths or 0)
+            or (poly.startRoot and currentRoot ~= poly.startRoot)
+            or not currentHum or currentHum.Health <= 0 then
+            cancelPoly("player/character changed")
+        end
+    end
+end
+
+-- Test panel (observation only; no movement/attack actions)
+local function createTestPanel()
+    local panelWidth = math.floor((Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize.X or 800) * 0.94)
+    local panelHeight = math.floor((Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize.Y or 450) * 0.90)
+    local panel = mk("Frame", {
+        Name = "TestPanel", AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(panelWidth, panelHeight),
+        BackgroundColor3 = BG, BorderSizePixel = 0, Visible = false, Active = true,
+        ClipsDescendants = true, ZIndex = 45,
+    }, root)
+    corner(panel, 12)
+    stroke(panel, LINE, 1)
+    uiRects[#uiRects + 1] = panel
+
+    local title = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 40),
+        BackgroundColor3 = PANEL, BorderSizePixel = 0,
+        Text = "  Тест атаки и позиции",
+        TextColor3 = TEXT, TextSize = 16, Font = Enum.Font.SourceSansBold,
+        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 46,
+    }, panel)
+    local titlePadding = Instance.new("UIPadding")
+    titlePadding.PaddingLeft = UDim.new(0, 10)
+    titlePadding.Parent = title
+
+    local closePanelButton = mk("TextButton", {
+        Position = UDim2.new(1, -46, 0, 5), Size = UDim2.fromOffset(36, 30),
+        BackgroundColor3 = GRAY, BorderSizePixel = 0, Text = "X", TextColor3 = TEXT,
+        TextSize = 14, Font = Enum.Font.SourceSansBold, ZIndex = 47,
+    }, panel)
+    corner(closePanelButton, 7)
+
+    local info = mk("TextLabel", {
+        Position = UDim2.fromOffset(10, 44), Size = UDim2.new(1, -20, 0, 50),
+        BackgroundTransparency = 1, Text = "", TextColor3 = MUTED, TextSize = 11,
+        Font = Enum.Font.SourceSans, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, ZIndex = 46,
+    }, panel)
+
+    local scroll = mk("ScrollingFrame", {
+        Position = UDim2.fromOffset(10, 98), Size = UDim2.new(1, -20, 1, -160),
+        BackgroundColor3 = PANEL2, BorderSizePixel = 0, ScrollBarThickness = 8,
+        CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y, ZIndex = 46,
+    }, panel)
+    corner(scroll, 8)
+    local content = mk("Frame", {
+        Position = UDim2.fromOffset(6, 6), Size = UDim2.new(1, -12, 0, 650),
+        BackgroundTransparency = 1, ZIndex = 46,
+    }, scroll)
+
+    local function pbutton(text, x, y, width, height, color, parent)
+        local b = mk("TextButton", {
+            Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(width, height),
+            BackgroundColor3 = color, BorderSizePixel = 0, Text = text,
+            TextColor3 = TEXT, TextSize = 12, Font = Enum.Font.SourceSansBold,
+            TextWrapped = true, AutoButtonColor = true, ZIndex = 47,
+        }, parent or content)
+        corner(b, 7)
+        return b
+    end
+
+    local innerWidth = math.max(220, panelWidth - 32)
+    local half = math.floor((innerWidth - 8) / 2)
+    local third = math.floor((innerWidth - 16) / 3)
+
+    local targetTitle = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 20),
+        BackgroundTransparency = 1, Text = "Цель для наблюдения (NPC, не «враг»)",
+        TextColor3 = TEXT, TextSize = 11, Font = Enum.Font.SourceSansBold,
+        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 47,
+    }, content)
+    local bNear = pbutton("Ближайший", 0, 22, third - 2, 32, BLUE)
+    local bNext = pbutton("Следующий", third + 4, 22, third - 2, 32, PANEL2)
+    local bClearTarget = pbutton("Сброс", (third + 4) * 2, 22, third - 2, 32, GRAY)
+
+    local attackTitle = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 62), Size = UDim2.new(1, 0, 0, 20),
+        BackgroundTransparency = 1, Text = "Тест атаки (действия выполняются вручную)",
+        TextColor3 = TEXT, TextSize = 11, Font = Enum.Font.SourceSansBold,
+        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 47,
+    }, content)
+    local bModeNormal = pbutton("Обычная", 0, 84, third - 2, 34, PANEL2)
+    local bModeSpin = pbutton("Spin", third + 4, 84, third - 2, 34, PANEL2)
+    local bModeOff = pbutton("Выкл", (third + 4) * 2, 84, third - 2, 34, GRAY)
+
+    local bStartTest = pbutton("Начать тест", 0, 124, half, 40, GREEN)
+    local bStopTest = pbutton("Завершить", half + 8, 124, half, 40, RED)
+    local testMetrics = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 170), Size = UDim2.new(1, 0, 0, 54),
+        BackgroundTransparency = 1, Text = "Тест не запускался.", TextColor3 = MUTED,
+        TextSize = 10, Font = Enum.Font.SourceSans, TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+        ZIndex = 47,
+    }, content)
+
+    local positionTitle = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 228), Size = UDim2.new(1, 0, 0, 20),
+        BackgroundTransparency = 1, Text = "Позиция над целью (только наблюдение)",
+        TextColor3 = TEXT, TextSize = 11, Font = Enum.Font.SourceSansBold,
+        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 47,
+    }, content)
+    local bMinus5 = pbutton("-5", 0, 250, 42, 32, PANEL2)
+    local bMinus1 = pbutton("-1", 46, 250, 42, 32, PANEL2)
+    local heightLabel = mk("TextLabel", {
+        Position = UDim2.fromOffset(92, 250), Size = UDim2.fromOffset(math.max(64, innerWidth - 190), 32),
+        BackgroundColor3 = PANEL, BorderSizePixel = 0, Text = "Высота: 6",
+        TextColor3 = TEXT, TextSize = 12, Font = Enum.Font.SourceSansBold, ZIndex = 47,
+    }, content)
+    corner(heightLabel, 7)
+    local bPlus1 = pbutton("+1", innerWidth - 90, 250, 42, 32, PANEL2)
+    local bPlus5 = pbutton("+5", innerWidth - 44, 250, 42, 32, PANEL2)
+
+    local bPositionToggle = pbutton("Позиция: вкл", 0, 290, half, 38, BLUE)
+    local bSamplePosition = pbutton("Снять точку", half + 8, 290, half, 38, PANEL2)
+    local positionMetrics = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 334), Size = UDim2.new(1, 0, 0, 52),
+        BackgroundTransparency = 1, Text = "Позиционный тест выключен.",
+        TextColor3 = MUTED, TextSize = 10, Font = Enum.Font.SourceSans,
+        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 47,
+    }, content)
+
+    local protoTitle = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 392), Size = UDim2.new(1, 0, 0, 20),
+        BackgroundTransparency = 1, Text = "Прототип: одиночные действия (без цикла)",
+        TextColor3 = TEXT, TextSize = 10, Font = Enum.Font.SourceSansBold,
+        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 47,
+    }, content)
+    local protoStatus = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 414), Size = UDim2.new(1, 0, 0, 48),
+        BackgroundTransparency = 1, Text = "Btn: не назначена | Input: проверка",
+        TextColor3 = MUTED, TextSize = 9, Font = Enum.Font.SourceSans,
+        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 47,
+    }, content)
+    local bAssign = pbutton("Захватить B-ID", 0, 466, half, 34, PANEL2)
+    local bNormalAction = pbutton("1 обычная", half + 8, 466, half, 34, GREEN)
+    local bSpinAction = pbutton("1 Spin 700ms", 0, 506, half, 34, BLUE)
+    local bPositionAction = pbutton("1 позиция", half + 8, 506, half, 34, BLUE)
+    local bRelease = pbutton("Повторить отпуск", 0, 546, innerWidth, 32, GRAY)
+    local protoNote = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 586), Size = UDim2.new(1, 0, 0, 50),
+        BackgroundTransparency = 1,
+        Text = "B-ID локален; роль вручную. Позиция сначала показывает дистанцию, затем требует подтверждение. STOP не отменяет уже выполненное; возможно падение/возврат сервером.",
+        TextColor3 = MUTED, TextSize = 9, Font = Enum.Font.SourceSans,
+        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 47,
+    }, content)
+
+    local bigStop = mk("TextButton", {
+        Position = UDim2.new(0, 10, 1, -54), Size = UDim2.new(1, -20, 0, 44),
+        BackgroundColor3 = RED, BorderSizePixel = 0, Text = "СТОП: тест / позиция",
+        TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 15,
+        Font = Enum.Font.SourceSansBold, ZIndex = 48,
+    }, panel)
+    corner(bigStop, 8)
+
+    local testUI = S.testUI
+    testUI.panel, testUI.info, testUI.content = panel, info, content
+    testUI.targetButtons = { bNear, bNext, bClearTarget }
+    testUI.modeButtons = { normal = bModeNormal, spin = bModeSpin, off = bModeOff }
+    testUI.testMetrics, testUI.positionMetrics = testMetrics, positionMetrics
+    testUI.heightLabel = heightLabel
+    testUI.positionToggle, testUI.samplePosition = bPositionToggle, bSamplePosition
+    testUI.protoStatus = protoStatus
+    testUI.assignButton, testUI.normalAction = bAssign, bNormalAction
+    testUI.spinAction, testUI.positionAction = bSpinAction, bPositionAction
+    testUI.releaseButton = bRelease
+    testUI.bigStop = bigStop
+
+    local function refreshTestPanel()
+        local target = S.rec and selectedTarget() or nil
+        local nearest = S.rec and nearestNpc() or nil
+        if target then
+            local hp, distance, vertical, age, full = targetMetrics(target)
+            local hpDelta, deltaAge = targetHpDeltaText(target)
+            local nearestText = ""
+            if nearest and nearest.model ~= target.model then
+                local nd = enemyDist(nearest)
+                nearestText = string.format(" | ближайший: %s d=%s",
+                    nearest.label, nd and string.format("%.1f", nd) or "?")
+            end
+            info.Text = string.format(
+                "Цель: %s %s | dXZ=%s dy=%s r=%s hp=%sc\nHP change: %s (client; не обязательно наш удар) | sample_age=%s%s\nВраждебность не определяется.",
+                target.label, target.kind,
+                distance and string.format("%.1f", distance) or "?",
+                vertical and string.format("%.1f", vertical) or "?",
+                full and string.format("%.1f", full) or "?",
+                hp and n(hp) or "?",
+                hpDelta and (string.format("Δ%s (%.1fs)", hpDelta, deltaAge)) or "нет/не наблюдалось",
+                string.format("%.1f", age or 0) .. "s",
+                nearestText
+            )
+        else
+            if not S.rec then
+                info.Text = "Цель: запись не начата.\nВключите запись и проверьте NPC на полигоне."
+            elseif trackedNpcCount() == 0 then
+                if trackedPlayerCount() > 0 then
+                    info.Text = "Цель: NPC не найдена; игроки не выбираются.\nВраждебность не определяется."
+                else
+                    info.Text = string.format(
+                        "Цель: NPC не найдена в радиусе %d.\nПроверьте, что вы на полигоне и запись идёт.", RADIUS)
+                end
+            else
+                info.Text = "Цель: NPC не найдена.\nВраждебность не определяется."
+            end
+        end
+
+        local test = S.test
+        if test.active then
+            testMetrics.Text = string.format(
+                "Идёт TEST mode=%s target=%s. Действия не автоматизируются.\nОкно: %s",
+                test.mode, test.targetLabel, clockText(math.max(0, (os.clock() - (test.startAt or os.clock())) * 1000))
+            )
+        elseif test.lastSummary then
+            testMetrics.Text = clean(test.lastSummary, 220)
+        else
+            testMetrics.Text = "Тест не запускался. Выберите режим и нажмите «Начать тест»."
+        end
+
+        local position = S.positionTest
+        if position.active then
+            local ptarget = position.targetModel and enemyByModel[position.targetModel] or nil
+            local _, distance, vertical, _, full = targetMetrics(ptarget)
+            local err = positionError(ptarget)
+            positionMetrics.Text = string.format(
+                "Позиция ВКЛ (%s). desired=%s dXZ=%s dy=%s r=%s err=%s\n%s",
+                S.positionAction and "одиночный CFrame-тест" or "наблюдение",
+                n(position.height),
+                distance and string.format("%.1f", distance) or "?",
+                vertical and string.format("%.1f", vertical) or "?",
+                full and string.format("%.1f", full) or "?",
+                err and string.format("%.1f", err) or "?",
+                S.positionAction and "STOP не отменяет уже выполненное перемещение." or "Перемещение не выполняется."
+            )
+        elseif S.positionPreview then
+            positionMetrics.Text = string.format(
+                "PREVIEW: %.1f studs (лимит %d), height=%s.\nНажмите «Подтвердить» ещё раз; STOP не отменяет уже выполненное.",
+                S.positionPreview.distance, POSITION_MOVE_LIMIT, n(S.positionPreview.height))
+        elseif position.lastSummary then
+            positionMetrics.Text = clean(position.lastSummary, 220)
+        else
+            positionMetrics.Text = "Позиционный тест выключен. Высота — только параметр наблюдения."
+        end
+
+        heightLabel.Text = "Высота: " .. n(position.height)
+        local mode = test.mode or "none"
+        bModeNormal.BackgroundColor3 = mode == "normal" and GREEN or PANEL2
+        bModeSpin.BackgroundColor3 = mode == "spin" and GREEN or PANEL2
+        bModeOff.BackgroundColor3 = mode == "none" and GRAY or PANEL2
+        bStartTest.Active = not test.active
+        bStopTest.Active = test.active
+        bStartTest.BackgroundTransparency = test.active and 0.45 or 0
+        bStopTest.BackgroundTransparency = test.active and 0 or 0.45
+        bPositionToggle.Text = position.active and "Позиция: выкл" or "Позиция: вкл"
+        bPositionToggle.BackgroundColor3 = position.active and RED or BLUE
+        bSamplePosition.Active = position.active
+        bSamplePosition.BackgroundTransparency = position.active and 0 or 0.45
+
+        local backendName = S.inputBackend and S.inputBackend.name or ("none: " .. S.inputBackendWhy)
+        local lastText = S.lastButton and S.lastButton.id or "нет"
+        local assignedText = S.attackButton and S.attackButton.id or "не назначена"
+        local targetText = target and target.label or "нет"
+        local actionText = "off"
+        if S.inputLock then actionText = "INPUT LOCK"
+        elseif S.assignMode then actionText = "assign mode"
+        elseif S.action then actionText = "1x " .. tostring(S.action.kind) .. " running"
+        elseif S.positionAction then actionText = "1x position running"
+        elseif S.positionPreview then actionText = "position preview"
+        elseif test.active then actionText = "manual window"
+        end
+        local previewText = S.positionPreview and string.format("%.1f", S.positionPreview.distance) or "нет"
+        protoStatus.Text = string.format(
+            "Assigned: %s | Last: %s | Input: %s | Assign: %s\nTarget: %s | Lock: %s | Preview: %s\nAction: %s; B-ID локален, роль вручную.",
+            assignedText, lastText, backendName, S.assignMode and "ON" or "off",
+            targetText, S.inputLock and "LOCK" or "ok", previewText, actionText
+        )
+        bAssign.Text = S.assignMode and "Жду кнопку..." or "Режим: назначить"
+        bAssign.BackgroundColor3 = S.assignMode and GREEN or ((S.rec and not S.inputLock) and BLUE or GRAY)
+        bNormalAction.BackgroundColor3 = (S.attackButton and S.inputBackend and target
+            and not S.inputLock and not S.assignMode) and GREEN or GRAY
+        bSpinAction.BackgroundColor3 = (S.attackButton and S.inputBackend and S.inputBackend.hold and target
+            and not S.inputLock and not S.assignMode) and BLUE or GRAY
+        bPositionAction.Text = S.positionPreview and ("Подтвердить " .. string.format("%.0f", S.positionPreview.distance)) or "1 позиция"
+        bPositionAction.BackgroundColor3 = (target and currentRoot and not S.inputLock and not S.assignMode)
+            and (S.positionPreview and GREEN or BLUE) or GRAY
+        bRelease.BackgroundColor3 = S.inputLock and RED or GRAY
+        bigStop.BackgroundColor3 = (test.active or position.active or S.action or S.positionAction or S.positionPreview) and RED or GRAY
+    end
+
+    local function openTestPanel()
+        panel.Visible = true
+        refreshTestPanel()
+    end
+    local function hideTestPanel()
+        panel.Visible = false
+    end
+
+    S.openTestPanel = openTestPanel
+    S.hideTestPanel = hideTestPanel
+    S.updateTestPanel = refreshTestPanel
+
+    uiConn(closePanelButton.Activated:Connect(guard("test-close", hideTestPanel)))
+    uiConn(testButton.Activated:Connect(guard("test-open", openTestPanel)))
+    uiConn(bNear.Activated:Connect(guard("target-nearest", function()
+        if not S.rec then notify("Сначала начните запись.", true); return end
+        if S.test.active or S.positionTest.active then notify("Сначала остановите тест.", true); return end
+        clearPositionPreview("target changed")
+        local target = nearestNpc()
+        if not target then
+            notify("NPC не найдена в радиусе " .. RADIUS .. "; включите запись/проверьте полигон.", true)
+            return
+        end
+        S.targetModel, S.targetLabel, S.targetKind = target.model, target.label, target.kind
+        refreshTestPanel()
+        notify("Цель: " .. target.label .. " (" .. target.kind .. "), враждебность не определена.")
+    end)))
+    uiConn(bNext.Activated:Connect(guard("target-next", function()
+        if not S.rec then notify("Сначала начните запись.", true); return end
+        if S.test.active or S.positionTest.active then notify("Сначала остановите тест.", true); return end
+        clearPositionPreview("target changed")
+        local target = nextNpc()
+        if not target then
+            notify("NPC не найдена в радиусе " .. RADIUS .. "; включите запись/проверьте полигон.", true)
+            return
+        end
+        S.targetModel, S.targetLabel, S.targetKind = target.model, target.label, target.kind
+        refreshTestPanel()
+    end)))
+    uiConn(bClearTarget.Activated:Connect(guard("target-clear", function()
+        if S.test.active or S.positionTest.active then notify("Сначала остановите тест.", true); return end
+        clearPositionPreview("target cleared")
+        S.targetModel, S.targetLabel, S.targetKind = nil, "", ""
+        refreshTestPanel()
+    end)))
+    uiConn(bModeNormal.Activated:Connect(guard("mode-normal", function()
+        if S.test.active then notify("Сначала завершите тест.", true); return end
+        S.test.mode = "normal"; refreshTestPanel()
+    end)))
+    uiConn(bModeSpin.Activated:Connect(guard("mode-spin", function()
+        if S.test.active then notify("Сначала завершите тест.", true); return end
+        S.test.mode = "spin"; refreshTestPanel()
+    end)))
+    uiConn(bModeOff.Activated:Connect(guard("mode-off", function()
+        if S.test.active then notify("Сначала завершите тест.", true); return end
+        S.test.mode = "none"; refreshTestPanel()
+    end)))
+    uiConn(bStartTest.Activated:Connect(guard("test-start", function()
+        clearPositionPreview("manual test start")
+        if startAttackTest(S.test.mode) then refreshTestPanel() end
+    end)))
+    uiConn(bStopTest.Activated:Connect(guard("test-stop", function()
+        if stopAttackTest("manual stop") then refreshTestPanel() end
+    end)))
+    uiConn(bMinus5.Activated:Connect(guard("height-minus5", function()
+        S.positionTest.height = math.clamp(S.positionTest.height - 5, 0, TEST_HEIGHT_MAX)
+        clearPositionPreview("height changed")
+        refreshTestPanel()
+    end)))
+    uiConn(bMinus1.Activated:Connect(guard("height-minus1", function()
+        S.positionTest.height = math.clamp(S.positionTest.height - 1, 0, TEST_HEIGHT_MAX)
+        clearPositionPreview("height changed")
+        refreshTestPanel()
+    end)))
+    uiConn(bPlus1.Activated:Connect(guard("height-plus1", function()
+        S.positionTest.height = math.clamp(S.positionTest.height + 1, 0, TEST_HEIGHT_MAX)
+        clearPositionPreview("height changed")
+        refreshTestPanel()
+    end)))
+    uiConn(bPlus5.Activated:Connect(guard("height-plus5", function()
+        S.positionTest.height = math.clamp(S.positionTest.height + 5, 0, TEST_HEIGHT_MAX)
+        clearPositionPreview("height changed")
+        refreshTestPanel()
+    end)))
+    uiConn(bPositionToggle.Activated:Connect(guard("position-toggle", function()
+        clearPositionPreview("position toggle")
+        if S.positionTest.active then
+            stopPositionTest("manual stop")
+        else
+            startPositionTest()
+        end
+        refreshTestPanel()
+    end)))
+    uiConn(bSamplePosition.Activated:Connect(guard("position-sample", function()
+        samplePosition(); refreshTestPanel()
+    end)))
+    uiConn(bAssign.Activated:Connect(guard("assign-button", function()
+        beginAssignMode()
+    end)))
+    uiConn(bRelease.Activated:Connect(guard("release-button", function()
+        if S.inputLock then
+            tryReleaseLock("manual retry")
+        else
+            notify("Блокировки отпускания нет.")
+        end
+        refreshTestPanel()
+    end)))
+    uiConn(bNormalAction.Activated:Connect(guard("single-normal", function()
+        if not runSingleAttack("normal") then refreshTestPanel() end
+    end)))
+    uiConn(bSpinAction.Activated:Connect(guard("single-spin", function()
+        if not runSingleAttack("spin") then refreshTestPanel() end
+    end)))
+    uiConn(bPositionAction.Activated:Connect(guard("single-position", function()
+        if not runSinglePosition() then refreshTestPanel() end
+    end)))
+    uiConn(bigStop.Activated:Connect(guard("big-stop", function()
+        stopAllTests("big STOP")
+        refreshTestPanel()
+    end)))
+end
+do
+    local okTestUI, errTestUI = pcall(createTestPanel)
+    if not okTestUI then recordError("test-panel", errTestUI) end
+end
+
+local function createPolygonPanel()
+    local vw = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize.X or 360
+    local panelWidth = math.clamp(math.floor(vw * 0.90), 280, 340)
+    local panelHeight = 342
+    local panel = mk("Frame", {
+        Name = "PolygonPanel", AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(panelWidth, panelHeight),
+        BackgroundColor3 = BG, BorderSizePixel = 0, Visible = false, Active = true,
+        ClipsDescendants = true, ZIndex = 44,
+    }, root)
+    corner(panel, 12); stroke(panel, LINE, 1)
+    uiRects[#uiRects + 1] = panel
+
+    local title = mk("TextLabel", {
+        Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 36),
+        BackgroundColor3 = PANEL, BorderSizePixel = 0, Text = "  Полигон: тест атаки",
+        TextColor3 = TEXT, TextSize = 15, Font = Enum.Font.SourceSansBold,
+        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 45,
+    }, panel)
+    local close = mk("TextButton", {
+        Position = UDim2.new(1, -42, 0, 3), Size = UDim2.fromOffset(36, 30),
+        BackgroundColor3 = GRAY, BorderSizePixel = 0, Text = "X", TextColor3 = TEXT,
+        TextSize = 14, Font = Enum.Font.SourceSansBold, ZIndex = 46,
+    }, panel)
+    corner(close, 7)
+
+    local status = mk("TextLabel", {
+        Position = UDim2.fromOffset(10, 42), Size = UDim2.new(1, -20, 0, 74),
+        BackgroundTransparency = 1, Text = "", TextColor3 = MUTED, TextSize = 10,
+        Font = Enum.Font.SourceSans, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, ZIndex = 45,
+    }, panel)
+    local inner = panelWidth - 20
+    local half = math.floor((inner - 8) / 2)
+    local bAssign = mk("TextButton", {
+        Position = UDim2.fromOffset(10, 118), Size = UDim2.fromOffset(inner, 44),
+        BackgroundColor3 = BLUE, BorderSizePixel = 0, Text = "Назначить атаку",
+        TextColor3 = TEXT, TextSize = 14, Font = Enum.Font.SourceSansBold, ZIndex = 45,
+    }, panel); corner(bAssign, 8)
+    local bNormal = mk("TextButton", {
+        Position = UDim2.fromOffset(10, 170), Size = UDim2.fromOffset(half, 48),
+        BackgroundColor3 = GREEN, BorderSizePixel = 0, Text = "Тест обычной",
+        TextColor3 = TEXT, TextSize = 13, Font = Enum.Font.SourceSansBold, TextWrapped = true, ZIndex = 45,
+    }, panel); corner(bNormal, 8)
+    local bSpin = mk("TextButton", {
+        Position = UDim2.fromOffset(10 + half + 8, 170), Size = UDim2.fromOffset(half, 48),
+        BackgroundColor3 = BLUE, BorderSizePixel = 0, Text = "Тест Spin",
+        TextColor3 = TEXT, TextSize = 13, Font = Enum.Font.SourceSansBold, TextWrapped = true, ZIndex = 45,
+    }, panel); corner(bSpin, 8)
+    local bStop = mk("TextButton", {
+        Position = UDim2.fromOffset(10, 226), Size = UDim2.new(1, -20, 0, 50),
+        BackgroundColor3 = RED, BorderSizePixel = 0, Text = "СТОП",
+        TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 16, Font = Enum.Font.SourceSansBold, ZIndex = 45,
+    }, panel); corner(bStop, 8)
+    local note = mk("TextLabel", {
+        Position = UDim2.fromOffset(10, 284), Size = UDim2.new(1, -20, 0, 46),
+        BackgroundTransparency = 1,
+        Text = "Одно действие, без NPC и перемещения. Ошибка ввода показывается здесь. Отсутствие ошибки НЕ доказывает попадание.",
+        TextColor3 = MUTED, TextSize = 9, Font = Enum.Font.SourceSans,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true, ZIndex = 45,
+    }, panel)
+
+    local function refreshPolygon()
+        local inputName = S.inputBackend and S.inputBackend.name or "none"
+        local buttonName = S.attackButton and S.attackButton.id or "не назначена"
+        local recName = S.rec and "on" or "off"
+        local lockName = S.inputLock and "INPUT LOCK" or "ok"
+        status.Text = string.format(
+            "Кнопка: %s | Input: %s\nЗапись: %s | Lock: %s\nРезультат: %s",
+            buttonName, inputName, recName, lockName, clean(S.polyResult, 150)
+        )
+        bAssign.Text = S.assignMode and "Жду нажатие кнопки..." or "Назначить атаку"
+        bAssign.BackgroundColor3 = S.assignMode and GREEN or BLUE
+        if S.poly then
+            bNormal.BackgroundColor3 = GRAY
+            bSpin.BackgroundColor3 = GRAY
+        else
+            bNormal.BackgroundColor3 = (S.inputBackend and S.attackButton and not S.inputLock) and GREEN or GRAY
+            bSpin.BackgroundColor3 = (S.inputBackend and S.attackButton and not S.inputLock) and BLUE or GRAY
+        end
+        bStop.BackgroundColor3 = (S.poly or S.assignMode or S.inputLock) and RED or GRAY
+    end
+
+    local function open()
+        panel.Visible = true
+        refreshPolygon()
+    end
+    local function hide()
+        panel.Visible = false
+    end
+    S.openPolygonPanel, S.hidePolygonPanel, S.updatePolygonPanel = open, hide, refreshPolygon
+
+    local function ensureRecording(fn)
+        if S.rec then fn(); return end
+        if type(S.startRecording) ~= "function" then
+            notify("Запись недоступна; нажмите Start в главном окне.", true)
+            return
+        end
+        S.startRecording()
+        notify("Запись включена автоматически; тест запускается.")
+        task.delay(0.35, function()
+            if S.rec then fn() else notify("Запись не запустилась.", true) end
+        end)
+    end
+
+    uiConn(close.Activated:Connect(guard("poly-close", hide)))
+    uiConn(polyButton.Activated:Connect(guard("poly-open", open)))
+    uiConn(bAssign.Activated:Connect(guard("poly-assign", function()
+        if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
+        ensureRecording(function() beginAssignMode() end)
+    end)))
+    uiConn(bNormal.Activated:Connect(guard("poly-normal", function()
+        if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
+        ensureRecording(function() runPolygonAttack("normal") end)
+    end)))
+    uiConn(bSpin.Activated:Connect(guard("poly-spin", function()
+        if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
+        ensureRecording(function() runPolygonAttack("spin") end)
+    end)))
+    uiConn(bStop.Activated:Connect(guard("poly-stop", function()
+        stopAllTests("polygon STOP")
+        refreshPolygon()
+    end)))
+end
+do
+    local okPoly, errPoly = pcall(createPolygonPanel)
+    if not okPoly then recordError("polygon-panel", errPoly) end
+end
+
+local function boot()
+-- Lifecycle and UI wiring are kept in their own function so the main chunk
+-- does not exceed Luau's local-register limit.
+local clearArmed, closeArmed = 0, 0
 local function closeDiagnostics()
     if S.closed then return end
+    local stopOk = true
+    if S.test.active or S.positionTest.active or S.action or S.positionAction
+        or S.poly or S.inputLock or S.positionPreview or S.assignMode then
+        stopOk = pcall(stopAllTests, "UI closed")
+    end
+    if not stopOk then
+        closeArmed = 0
+        bClose.Text = "Закрыть"
+        say("SYS", "close aborted: stopAll failed")
+        notify("Закрытие отменено: не удалось безопасно остановить активные действия.", true)
+        return
+    end
+    if not resolveInputLockForClose() then
+        closeArmed = 0
+        bClose.Text = "Закрыть"
+        say("SYS", "close aborted: input release not confirmed")
+        notify("Закрытие отменено: отпускание ввода НЕ подтверждено. Нажмите «Повторить отпуск»; если не удаётся — перезапустите экзекьютор/игру.", true)
+        return
+    end
     if S.rec then
         local segment = S.segs[#S.segs]
         if segment and not segment.stop then segment.stop = os.clock() end
@@ -2457,6 +4270,15 @@ local function startRecording()
     S.gen = S.gen + 1
     S.remoteCallsSession = 0
     S.remoteFirstSessionAt = nil
+    S.test.active, S.positionTest.active = false, false
+    S.test.mode = "none"
+    S.test.lastSummary, S.positionTest.lastSummary = nil, nil
+    S.targetModel, S.targetLabel, S.targetKind = nil, "", ""
+    S.lastButton = nil
+    -- attackButton is kept across recording restarts and validated before use.
+    S.action, S.positionAction = nil, nil
+    S.assignMode, S.assignUntil, S.positionPreview = false, nil, nil
+    S.features.normal, S.features.spin, S.features.blessing, S.features.hold = false, false, false, false
     resetStringIds()
     local generation = S.gen
     local startAt = os.clock()
@@ -2493,6 +4315,10 @@ end
 
 local function stopRecording()
     if not S.rec then notify("Запись уже остановлена.", true); return end
+    if S.test.active or S.positionTest.active or S.action or S.positionAction
+        or S.poly or S.inputLock or S.positionPreview or S.assignMode then
+        pcall(stopAllTests, "recording stopped")
+    end
     local now = os.clock()
     local segment = S.segs[#S.segs]
     if segment and not segment.stop then segment.stop = now end
@@ -2513,6 +4339,12 @@ local function stopRecording()
 end
 
 local function clearJournal()
+    if S.test.active or S.positionTest.active or S.action or S.positionAction
+        or S.poly or S.inputLock or S.positionPreview or S.assignMode then
+        pcall(stopAllTests, "journal cleared")
+    end
+    S.test.lastSummary, S.positionTest.lastSummary = nil, nil
+    S.clipboardLargeSkips = 0
     S.buf, S.wi, S.count, S.total, S.dropped, S.firstDrop = {}, 1, 0, 0, 0, nil
     S.tags, S.skips, S.errors, S.errSeen, S.errCount, S.lastErrLog = {}, {}, {}, {}, 0, 0
     S.deaths, S.respawns, S.lastDeath, S.pending, S.unmapped, S.starts = 0, 0, nil, false, 0, 0
@@ -2538,7 +4370,6 @@ local function clearJournal()
     notify("Журнал очищен.")
 end
 
-local clearArmed, closeArmed = 0, 0
 local function doClear()
     local now = os.clock()
     if now < clearArmed then
@@ -2571,17 +4402,8 @@ local function doClose()
 end
 
 local function copyReport()
-    local text = buildReport()
-    local ok, err = tryCopy(text)
-    if ok then
-        notify(string.format("Скопировано: %d строк, %d КБ", countLines(text),
-            math.max(1, math.floor(#text / 1024))))
-        return
-    end
-    local file, saveErr = trySave(text)
-    local info = file and ("Буфер недоступен (" .. clean(err, 80) .. "). Файл: " .. file)
-        or ("Буфер и файл недоступны (" .. clean(err, 60) .. "; " .. clean(saveErr, 60) .. ")")
-    openViewer(text, info)
+    openViewer(buildReport(),
+        "Просмотр отчёта. Автоматического копирования нет: используйте «Копировать стр.» или «В файл».")
 end
 
 local function showReport()
@@ -2612,7 +4434,26 @@ genv.__GloryBoundDiagnostic = api
 
 local function updateStatus()
     if S.closed then return end
+    monitorTests()
     local now = os.clock()
+    if S.assignMode and (S.inputLock or now > (S.assignUntil or 0)) then
+        S.assignMode, S.assignUntil = false, nil
+        notify("Режим назначения кнопки завершён/истёк. Назначьте заново.", true)
+    end
+    if S.positionPreview then
+        local preview = S.positionPreview
+        local target = preview.targetModel and enemyByModel[preview.targetModel] or nil
+        if now - preview.at > POSITION_PREVIEW_TIMEOUT then
+            clearPositionPreview("preview timeout")
+            notify("Предпросмотр позиции истёк; перемещение не выполнено.", true)
+        elseif not S.rec or S.targetModel ~= preview.targetModel
+            or currentRoot ~= preview.root or currentHum ~= preview.hum
+            or not currentHum or currentHum.Health <= 0 or S.deaths > preview.startDeaths
+            or not target or target.kind ~= "npc" or not target.hum or target.hum.Health <= 0 then
+            clearPositionPreview("target/character changed")
+            notify("Цель/персонаж изменились; предпросмотр отменён, другой NPC не подставляется.", true)
+        end
+    end
     for input, session in pairs(touchSessions) do
         if now - session.start > 60 then touchSessions[input] = nil end
     end
@@ -2656,13 +4497,46 @@ local function updateStatus()
     elseif caps.clipboardOK == true then clipState = "OK"
     else clipState = "есть" end
     local trackState = (S.enemyWatchers > 0 or #enemies > 0) and (#enemies .. "/" .. MAX_TRACKED) or "--"
-    capsLabel.Text = string.format("Аним:%s Ввод:%s R:%s Об:%s Б:%s",
+    local capsText = string.format("Аним:%s Ввод:%s R:%s Об:%s Б:%s",
         animState, inputState, remoteShortState(), trackState, clipState)
+    local targetLine = targetLineText()
+    if S.positionTest.active then
+        local ptarget = S.positionTest.targetModel and enemyByModel[S.positionTest.targetModel] or nil
+        if ptarget then
+            local _, pd, pdy, _, pfull = targetMetrics(ptarget)
+            local perr = positionError(ptarget)
+            targetLine = string.format("POS %s d%s dy%s r%s H%s err%s",
+                ptarget.label,
+                pd and string.format("%.1f", pd) or "?",
+                pdy and string.format("%.1f", pdy) or "?",
+                pfull and string.format("%.1f", pfull) or "?",
+                n(S.positionTest.height),
+                perr and string.format("%.1f", perr) or "?")
+        end
+    end
+    if S.test.active then
+        capsText = capsText .. " · T:" .. S.test.mode
+    end
+    capsLabel.Text = targetLine .. "\n" .. capsText
     updateRemoteButton()
-    mini.Text = S.rec and "● REC" or "DIAG"
-    mini.BackgroundColor3 = S.rec and Color3.fromRGB(130, 42, 42) or BLUE
+    if S.test.active or S.positionTest.active or S.action or S.positionAction or S.poly
+        or S.inputLock or S.positionPreview or S.assignMode then
+        mini.Text = "STOP"
+        mini.BackgroundColor3 = RED
+    elseif S.rec then
+        mini.Text = "● REC"
+        mini.BackgroundColor3 = Color3.fromRGB(130, 42, 42)
+    else
+        mini.Text = "DIAG"
+        mini.BackgroundColor3 = BLUE
+    end
+    if S.testUI.panel and S.testUI.panel.Visible and S.updateTestPanel then
+        pcall(S.updateTestPanel)
+    end
+    if S.updatePolygonPanel then pcall(S.updatePolygonPanel) end
     bStart.Active, bStop.Active = not S.rec, S.rec
 end
+S.startRecording = startRecording
 
 task.spawn(function()
     while not S.closed do
@@ -2674,3 +4548,5 @@ end)
 refreshButtons()
 updateStatus()
 notify("Диагностика готова. Нажмите «Начать запись».")
+end
+boot()
