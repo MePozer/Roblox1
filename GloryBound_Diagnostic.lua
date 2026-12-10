@@ -1,4 +1,4 @@
--- GloryBound diagnostic (read-only). Version 1.8
+-- GloryBound diagnostic (read-only). Version 1.8.1
 -- Delta Executor / Android. No game actions, no HTTP, no loadstring.
 -- Journal is in memory only; death/respawn preserves it, closing the UI does not.
 
@@ -7,7 +7,7 @@ local Workspace = game:GetService("Workspace")
 local UIS = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
 
-local VERSION = "1.8"
+local VERSION = "1.8.1"
 local notify
 local PLACE_ID = tostring(game.PlaceId)
 local CAP = 3000
@@ -1014,6 +1014,9 @@ local BLUE = Color3.fromRGB(44, 84, 146)
 local GRAY = Color3.fromRGB(58, 64, 76)
 local DARKRED = Color3.fromRGB(92, 38, 38)
 
+local U = {}
+local root
+do
 local viewport = (Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize) or Vector2.new(800, 450)
 local panelW = math.clamp(math.floor(viewport.X * 0.46), 286, 356)
 if viewport.X < panelW + 16 then panelW = math.max(240, math.floor(viewport.X) - 16) end
@@ -1021,7 +1024,7 @@ local panelH = 264
 local startX = math.max(8, math.floor((viewport.X - panelW) / 2))
 local startY = math.max(8, math.min(52, math.floor(viewport.Y) - panelH - 8))
 
-local root = mk("ScreenGui", {
+root = mk("ScreenGui", {
     Name = "GB_Diagnostic_UI", ResetOnSpawn = false, IgnoreGuiInset = true,
     DisplayOrder = 999999, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Enabled = true,
 }, nil)
@@ -1038,64 +1041,64 @@ pcall(function()
     if type(protectgui) == "function" then protectgui(root) end
 end)
 
-local main = mk("Frame", {
+U.main = mk("Frame", {
     Name = "Main", Position = UDim2.fromOffset(startX, startY), Size = UDim2.fromOffset(panelW, panelH),
     BackgroundColor3 = BG, BackgroundTransparency = 0.03, BorderSizePixel = 0,
     ClipsDescendants = true, Active = true,
 }, root)
-corner(main, 12); stroke(main, LINE, 1)
+corner(U.main, 12); stroke(U.main, LINE, 1)
 
-local title = mk("TextButton", {
+U.title = mk("TextButton", {
     Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 36),
     BackgroundColor3 = PANEL, AutoButtonColor = false, BorderSizePixel = 0,
     Text = "  GB", TextColor3 = TEXT, TextSize = 16,
     Font = Enum.Font.SourceSansBold, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 2,
-}, main)
+}, U.main)
 do
-    local p = Instance.new("UIPadding"); p.PaddingLeft = UDim.new(0, 10); p.Parent = title
+    local p = Instance.new("UIPadding"); p.PaddingLeft = UDim.new(0, 10); p.Parent = U.title
 end
 
-local status = mk("TextLabel", {
+U.status = mk("TextLabel", {
     Position = UDim2.fromOffset(10, 40), Size = UDim2.new(1, -20, 0, 40),
     BackgroundTransparency = 1, Text = "Готово.", TextColor3 = MUTED, TextSize = 12,
     Font = Enum.Font.SourceSans, TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, ZIndex = 2,
-}, main)
+}, U.main)
 
-local capsLabel = mk("TextLabel", {
+U.capsLabel = mk("TextLabel", {
     Position = UDim2.fromOffset(10, 84), Size = UDim2.new(1, -20, 0, 26),
     BackgroundTransparency = 1, Text = "", TextColor3 = Color3.fromRGB(130, 142, 160),
     TextSize = 10, Font = Enum.Font.SourceSans, TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, ZIndex = 2,
-}, main)
+}, U.main)
 
-local polyButton = mk("TextButton", {
+U.polyButton = mk("TextButton", {
     Position = UDim2.new(1, -198, 0, 3), Size = UDim2.fromOffset(32, 30),
     BackgroundColor3 = GREEN, BorderSizePixel = 0, Text = "P", TextColor3 = TEXT,
     TextSize = 14, Font = Enum.Font.SourceSansBold, ZIndex = 3,
-}, main)
-corner(polyButton, 7)
+}, U.main)
+corner(U.polyButton, 7)
 
-local testButton = mk("TextButton", {
+U.testButton = mk("TextButton", {
     Position = UDim2.new(1, -160, 0, 3), Size = UDim2.fromOffset(32, 30),
     BackgroundColor3 = PANEL2, BorderSizePixel = 0, Text = "T", TextColor3 = TEXT,
     TextSize = 14, Font = Enum.Font.SourceSansBold, ZIndex = 3,
-}, main)
-corner(testButton, 7)
+}, U.main)
+corner(U.testButton, 7)
 
-local remoteButton = mk("TextButton", {
+U.remoteButton = mk("TextButton", {
     Position = UDim2.new(1, -122, 0, 3), Size = UDim2.fromOffset(74, 30),
     BackgroundColor3 = GRAY, BorderSizePixel = 0, Text = "R:off", TextColor3 = TEXT,
     TextSize = 11, Font = Enum.Font.SourceSansBold, TextWrapped = true, ZIndex = 3,
-}, main)
-corner(remoteButton, 7)
+}, U.main)
+corner(U.remoteButton, 7)
 
-local collapse = mk("TextButton", {
+U.collapse = mk("TextButton", {
     Position = UDim2.new(1, -42, 0, 3), Size = UDim2.fromOffset(38, 30),
     BackgroundColor3 = GRAY, BorderSizePixel = 0, Text = "-", TextColor3 = TEXT,
     TextSize = 22, Font = Enum.Font.SourceSansBold, ZIndex = 3,
-}, main)
-corner(collapse, 7)
+}, U.main)
+corner(U.collapse, 7)
 
 local pad, gap, bH = 10, 8, 44
 local bW = math.floor((panelW - pad * 2 - gap) / 2)
@@ -1105,27 +1108,27 @@ local function button(text, x, y, color)
         Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(bW, bH),
         BackgroundColor3 = color, BorderSizePixel = 0, Text = text, TextColor3 = Color3.new(1, 1, 1),
         TextSize = 15, Font = Enum.Font.SourceSansBold, TextWrapped = true, AutoButtonColor = true, ZIndex = 3,
-    }, main)
+    }, U.main)
     corner(b, 8)
     return b
 end
 
-local bStart = button("Начать запись", pad, y1, GREEN)
-local bStop = button("Остановить запись", pad + bW + gap, y1, RED)
-local bCopy = button("Копировать отчёт", pad, y2, BLUE)
-local bShow = button("Показать отчёт", pad + bW + gap, y2, PANEL2)
-local bClear = button("Очистить", pad, y3, GRAY)
-local bClose = button("Закрыть", pad + bW + gap, y3, DARKRED)
+U.bStart = button("Начать запись", pad, y1, GREEN)
+U.bStop = button("Остановить запись", pad + bW + gap, y1, RED)
+U.bCopy = button("Копировать отчёт", pad, y2, BLUE)
+U.bShow = button("Показать отчёт", pad + bW + gap, y2, PANEL2)
+U.bClear = button("Очистить", pad, y3, GRAY)
+U.bClose = button("Закрыть", pad + bW + gap, y3, DARKRED)
 
-local mini = mk("TextButton", {
+U.mini = mk("TextButton", {
     Name = "Mini", Position = UDim2.fromOffset(startX, startY), Size = UDim2.fromOffset(88, 54),
     BackgroundColor3 = BLUE, BorderSizePixel = 0, Text = "DIAG", TextColor3 = Color3.new(1, 1, 1),
     TextSize = 14, Font = Enum.Font.SourceSansBold, TextWrapped = true,
     AutoButtonColor = true, Visible = false, ZIndex = 20,
 }, root)
-corner(mini, 12); stroke(mini, LINE, 1)
+corner(U.mini, 12); stroke(U.mini, LINE, 1)
 
-local uiRects = { main, mini }
+U.rects = { U.main, U.mini }
 
 local function clampFrame(frame)
     local vp = (Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize) or viewport
@@ -1163,25 +1166,25 @@ local function draggable(frame, handle, onTap)
     end)))
 end
 
-draggable(main, title)
-draggable(mini, mini, function()
+draggable(U.main, U.title)
+draggable(U.mini, U.mini, function()
     if (S.test.active or S.positionTest.active or S.action or S.positionAction or S.poly
         or S.inputLock or S.positionPreview or S.assignMode)
         and type(S.stopAllTests) == "function" then
         S.stopAllTests("mini STOP")
         return
     end
-    mini.Visible = false
-    main.Position = mini.Position
-    main.Visible = true
-    clampFrame(main)
+    U.mini.Visible = false
+    U.main.Position = U.mini.Position
+    U.main.Visible = true
+    clampFrame(U.main)
 end)
 
 do
     local cam = Workspace.CurrentCamera
     if cam then
         uiConn(cam:GetPropertyChangedSignal("ViewportSize"):Connect(guard("viewport", function()
-            if not S.closed then clampFrame(main); clampFrame(mini) end
+            if not S.closed then clampFrame(U.main); clampFrame(U.mini) end
         end)))
     end
 end
@@ -1189,19 +1192,20 @@ end
 local function setCollapsed(value)
     if S.closed then return end
     if value then
-        mini.Position = main.Position
-        mini.Visible = true
-        main.Visible = false
-        clampFrame(mini)
+        U.mini.Position = U.main.Position
+        U.mini.Visible = true
+        U.main.Visible = false
+        clampFrame(U.mini)
     else
-        main.Position = mini.Position
-        mini.Visible = false
-        main.Visible = true
-        clampFrame(main)
+        U.main.Position = U.mini.Position
+        U.mini.Visible = false
+        U.main.Visible = true
+        clampFrame(U.main)
     end
 end
+U.setCollapsed = setCollapsed
 
-uiConn(collapse.Activated:Connect(guard("collapse", function() setCollapsed(true) end)))
+uiConn(U.collapse.Activated:Connect(guard("collapse", function() U.setCollapsed(true) end)))
 uiConn(root.AncestryChanged:Connect(guard("ui-parent", function()
     if S.closed or root.Parent then return end
     task.delay(0.5, function()
@@ -1211,6 +1215,7 @@ uiConn(root.AncestryChanged:Connect(guard("ui-parent", function()
         end
     end)
 end)))
+end
 
 -- Shared activation list and input helpers
 local obsConns = {}
@@ -1224,7 +1229,7 @@ local function disconnectList(list)
 end
 
 local function insideOwnUI(x, y)
-    for _, frame in ipairs(uiRects) do
+    for _, frame in ipairs(U.rects) do
         local ok, visible, position, size = pcall(function()
             return frame.Visible, frame.AbsolutePosition, frame.AbsoluteSize
         end)
@@ -2308,8 +2313,7 @@ local function tagDeltaText(snapshot)
 end
 
 -- Report and viewer
-local viewer, viewerText, viewerPages, viewerPage = nil, nil, {}, 1
-local viewerScroll, viewerTextLabel, viewerPageLabel, viewerInfo, viewerPrev, viewerNext
+local V = { frame = nil, pages = {}, page = 1 }
 
 local function paginate(text, perPage)
     local pages, current = {}, {}
@@ -2322,29 +2326,29 @@ local function paginate(text, perPage)
 end
 
 local function showPage(page)
-    if not viewer or #viewerPages == 0 then return end
-    viewerPage = math.clamp(page, 1, #viewerPages)
-    viewerTextLabel.Text = viewerPages[viewerPage]
-    viewerPageLabel.Text = string.format("Стр. %d / %d", viewerPage, #viewerPages)
-    viewerPrev.Active = viewerPage > 1
-    viewerPrev.BackgroundTransparency = viewerPage > 1 and 0 or 0.45
-    viewerNext.Active = viewerPage < #viewerPages
-    viewerNext.BackgroundTransparency = viewerPage < #viewerPages and 0 or 0.45
-    if viewerScroll then viewerScroll.CanvasPosition = Vector2.new(0, 0) end
+    if not V.frame or #V.pages == 0 then return end
+    V.page = math.clamp(page, 1, #V.pages)
+    V.textLabel.Text = V.pages[V.page]
+    V.pageLabel.Text = string.format("Стр. %d / %d", V.page, #V.pages)
+    V.prev.Active = V.page > 1
+    V.prev.BackgroundTransparency = V.page > 1 and 0 or 0.45
+    V.next.Active = V.page < #V.pages
+    V.next.BackgroundTransparency = V.page < #V.pages and 0 or 0.45
+    if V.scroll then V.scroll.CanvasPosition = Vector2.new(0, 0) end
 end
 
 local function openViewer(text, info)
-    if not viewer then return end
-    viewerText = text or ""
-    viewerPages = paginate(viewerText, REPORT_PAGE_LINES)
-    viewerInfo.Text = clean(info or "", 220)
-    viewer.Visible = true
+    if not V.frame then return end
+    V.text = text or ""
+    V.pages = paginate(V.text, REPORT_PAGE_LINES)
+    V.info.Text = clean(info or "", 220)
+    V.frame.Visible = true
     showPage(1)
 end
 
 local function closeViewer()
-    if viewer then viewer.Visible = false end
-    viewerText, viewerPages = nil, {}
+    if V.frame then V.frame.Visible = false end
+    V.text, V.pages = nil, {}
 end
 
 local function tryCopy(text)
@@ -2527,7 +2531,7 @@ local function buildReport()
     end
     add("HP и distance — клиентские наблюдения; HP может отображаться с задержкой.")
     add("first_hp_drop считается от предыдущего наблюдённого HP (не от startHP); любое снижение не доказывает попадание игрока.")
-    add("=== Прототип v1.8 ===")
+    add("=== Прототип v1.8.1 ===")
     add("Доступно: target HUD и одиночные тесты Normal/Spin/Position — только по явной кнопке, при найденном input backend и назначенной кнопке.")
     add("Нет непрерывного цикла, blessing, auto-dodge и удержания высоты.")
     add("Single attack/Spin используют вручную назначенную кнопку и input backend; B-ID не постоянный.")
@@ -2608,63 +2612,63 @@ local function countLines(text)
 end
 
 -- Build viewer UI after report functions exist (callbacks use them)
-do
-    viewer = mk("Frame", {
+local function buildViewer()
+    V.frame = mk("Frame", {
         Name = "ReportViewer", AnchorPoint = Vector2.new(0.5, 0.5),
         Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(0.94, 0.90),
         BackgroundColor3 = BG, BorderSizePixel = 0, Visible = false, Active = true,
         ClipsDescendants = true, ZIndex = 50,
     }, root)
-    corner(viewer, 12); stroke(viewer, LINE, 1)
+    corner(V.frame, 12); stroke(V.frame, LINE, 1)
 
     local vTitle = mk("TextLabel", {
         Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = PANEL,
         BorderSizePixel = 0, Text = "  Отчёт (снимок журнала)", TextColor3 = TEXT, TextSize = 16,
         Font = Enum.Font.SourceSansBold, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 51,
-    }, viewer)
+    }, V.frame)
     local vp = Instance.new("UIPadding"); vp.PaddingLeft = UDim.new(0, 10); vp.Parent = vTitle
 
-    viewerScroll = mk("ScrollingFrame", {
+    V.scroll = mk("ScrollingFrame", {
         Position = UDim2.fromOffset(10, 48), Size = UDim2.new(1, -20, 1, -182),
         BackgroundColor3 = PANEL2, BorderSizePixel = 0, ScrollBarThickness = 8,
         CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
         ScrollingDirection = Enum.ScrollingDirection.Y, ZIndex = 51,
-    }, viewer)
-    corner(viewerScroll, 8)
+    }, V.frame)
+    corner(V.scroll, 8)
 
-    viewerTextLabel = mk("TextLabel", {
+    V.textLabel = mk("TextLabel", {
         Position = UDim2.fromOffset(6, 6), Size = UDim2.new(1, -12, 0, 0),
         AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = "",
         TextColor3 = TEXT, TextSize = 13, Font = Enum.Font.SourceSans,
         TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
         TextWrapped = true, ZIndex = 51,
-    }, viewerScroll)
+    }, V.scroll)
 
-    viewerInfo = mk("TextLabel", {
+    V.info = mk("TextLabel", {
         Position = UDim2.new(0, 10, 1, -130), Size = UDim2.new(1, -20, 0, 28),
         BackgroundTransparency = 1, Text = "", TextColor3 = MUTED, TextSize = 11,
         Font = Enum.Font.SourceSans, TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, ZIndex = 51,
-    }, viewer)
+    }, V.frame)
 
-    viewerPrev = mk("TextButton", {
+    V.prev = mk("TextButton", {
         Position = UDim2.new(0, 10, 1, -98), Size = UDim2.fromOffset(48, 36),
         BackgroundColor3 = GRAY, BorderSizePixel = 0, Text = "<", TextColor3 = TEXT,
         TextSize = 20, Font = Enum.Font.SourceSansBold, ZIndex = 51,
-    }, viewer)
-    corner(viewerPrev, 8)
-    viewerNext = mk("TextButton", {
+    }, V.frame)
+    corner(V.prev, 8)
+    V.next = mk("TextButton", {
         Position = UDim2.new(1, -58, 1, -98), Size = UDim2.fromOffset(48, 36),
         BackgroundColor3 = GRAY, BorderSizePixel = 0, Text = ">", TextColor3 = TEXT,
         TextSize = 20, Font = Enum.Font.SourceSansBold, ZIndex = 51,
-    }, viewer)
-    corner(viewerNext, 8)
-    viewerPageLabel = mk("TextLabel", {
+    }, V.frame)
+    corner(V.next, 8)
+    V.pageLabel = mk("TextLabel", {
         Position = UDim2.new(0, 66, 1, -98), Size = UDim2.new(1, -132, 0, 36),
         BackgroundTransparency = 1, Text = "Стр. 1 / 1", TextColor3 = MUTED, TextSize = 12,
         Font = Enum.Font.SourceSans, TextXAlignment = Enum.TextXAlignment.Center,
         TextYAlignment = Enum.TextYAlignment.Center, ZIndex = 51,
-    }, viewer)
+    }, V.frame)
 
     local actionCount = caps.write and 3 or 2
     local function action(index, text, color)
@@ -2674,7 +2678,7 @@ do
             Size = UDim2.new(cell, -16, 0, 32), BackgroundColor3 = color,
             BorderSizePixel = 0, Text = text, TextColor3 = TEXT, TextSize = 13,
             Font = Enum.Font.SourceSansBold, TextWrapped = true, ZIndex = 51,
-        }, viewer)
+        }, V.frame)
         corner(b, 8)
         return b
     end
@@ -2682,32 +2686,33 @@ do
     local vSave = caps.write and action(2, "В файл", PANEL2) or nil
     local vClose = action(actionCount, "Закрыть", DARKRED)
 
-    uiConn(viewerPrev.Activated:Connect(guard("v-prev", function() showPage(viewerPage - 1) end)))
-    uiConn(viewerNext.Activated:Connect(guard("v-next", function() showPage(viewerPage + 1) end)))
+    uiConn(V.prev.Activated:Connect(guard("v-prev", function() showPage(V.page - 1) end)))
+    uiConn(V.next.Activated:Connect(guard("v-next", function() showPage(V.page + 1) end)))
     uiConn(vCopy.Activated:Connect(guard("v-copy", function()
-        local pageText = viewerPages[viewerPage] or ""
+        local pageText = V.pages[V.page] or ""
         local ok, err = tryCopy(pageText)
         if ok then
-            viewerInfo.Text = string.format("Страница %d/%d скопирована: %d строк, %d КБ",
-                viewerPage, #viewerPages, countLines(pageText),
+            V.info.Text = string.format("Страница %d/%d скопирована: %d строк, %d КБ",
+                V.page, #V.pages, countLines(pageText),
                 math.max(1, math.floor(#pageText / 1024)))
         elseif err == "too_large" then
-            viewerInfo.Text = "Страница слишком большая для буфера; используйте «В файл»."
+            V.info.Text = "Страница слишком большая для буфера; используйте «В файл»."
         else
             local file, saveErr = trySave(pageText)
-            viewerInfo.Text = file and ("Буфер недоступен (" .. clean(err, 60) .. "). Страница сохранена: " .. file)
+            V.info.Text = file and ("Буфер недоступен (" .. clean(err, 60) .. "). Страница сохранена: " .. file)
                 or ("Буфер и файл страницы недоступны (" .. clean(err, 50) .. "; " .. clean(saveErr, 50) .. ")")
         end
     end)))
     if vSave then
         uiConn(vSave.Activated:Connect(guard("v-save", function()
-            local file, err = trySave(viewerText or "")
-            viewerInfo.Text = file and ("Сохранено: " .. file) or ("Не сохранено: " .. clean(err, 160))
+            local file, err = trySave(V.text or "")
+            V.info.Text = file and ("Сохранено: " .. file) or ("Не сохранено: " .. clean(err, 160))
         end)))
     end
     uiConn(vClose.Activated:Connect(guard("v-close", closeViewer)))
 end
-uiRects[#uiRects + 1] = viewer
+buildViewer()
+U.rects[#U.rects + 1] = V.frame
 
 notify = function(text, bad)
     S.notify, S.notifyAt, S.notifyBad = redactText(text, 240), os.clock() + 3.5, bad == true
@@ -2723,10 +2728,10 @@ local function disconnectObservers()
 end
 
 local function refreshButtons()
-    bStart.Active = not S.rec
-    bStop.Active = S.rec
-    bStart.BackgroundTransparency = S.rec and 0.45 or 0
-    bStop.BackgroundTransparency = S.rec and 0 or 0.45
+    U.bStart.Active = not S.rec
+    U.bStop.Active = S.rec
+    U.bStart.BackgroundTransparency = S.rec and 0.45 or 0
+    U.bStop.BackgroundTransparency = S.rec and 0 or 0.45
 end
 
 local function remoteShortState()
@@ -2747,17 +2752,17 @@ local function remoteShortState()
 end
 
 local function updateRemoteButton()
-    if not remoteButton then return end
+    if not U.remoteButton then return end
     local state = remoteShortState()
-    remoteButton.Text = "R:" .. state
+    U.remoteButton.Text = "R:" .. state
     if state == "rec" then
-        remoteButton.BackgroundColor3 = GREEN
+        U.remoteButton.BackgroundColor3 = GREEN
     elseif state == "on" or state == "arm" or state == "ready" then
-        remoteButton.BackgroundColor3 = BLUE
+        U.remoteButton.BackgroundColor3 = BLUE
     elseif state == "ERR" or state == "pass" then
-        remoteButton.BackgroundColor3 = DARKRED
+        U.remoteButton.BackgroundColor3 = DARKRED
     else
-        remoteButton.BackgroundColor3 = GRAY
+        U.remoteButton.BackgroundColor3 = GRAY
     end
 end
 
@@ -2889,6 +2894,7 @@ local function cancelActions(reason)
     end
 end
 
+local function buildFeatures()
 local function startAttackTest(mode, targetOverride, source)
     if not S.rec then notify("Сначала начните запись.", true); return false end
     if S.poly then notify("Сначала завершите тест на полигоне (STOP).", true); return false end
@@ -3175,7 +3181,7 @@ local function runSingleAttack(kind)
     end
     S.positionPreview = nil
     if not startAttackTest(kind, target, "single") then return end
-    setCollapsed(true)
+    U.setCollapsed(true)
     local action = {
         kind = kind, cancelled = false, down = false,
         x = button.x, y = button.y, backend = backend,
@@ -3343,7 +3349,7 @@ local function runSinglePosition()
             return
         end
         if not startPositionTest(liveTarget, "single") then return end
-        setCollapsed(true)
+        U.setCollapsed(true)
         clearPositionPreview("confirmed")
         local action = { cancelled = false, startedAt = os.clock(), targetModel = preview.targetModel,
             targetPos = targetPos, rootRef = currentRoot, humRef = currentHum, rootPos = rootPos,
@@ -3523,7 +3529,7 @@ local function runPolygonAttack(kind)
     say("POLY", string.format("start kind=%s btn=%s backend=%s; target=none; no_movement; one_action",
         kind, button.id, backend.name))
     if S.hidePolygonPanel then pcall(S.hidePolygonPanel) end
-    setCollapsed(true)
+    U.setCollapsed(true)
     task.spawn(function()
         task.wait(0.15)
         if poly.cancelled or not S.rec or S.closed or S.poly ~= poly then
@@ -3679,7 +3685,7 @@ local function createTestPanel()
     }, root)
     corner(panel, 12)
     stroke(panel, LINE, 1)
-    uiRects[#uiRects + 1] = panel
+    U.rects[#U.rects + 1] = panel
 
     local title = mk("TextLabel", {
         Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 40),
@@ -3971,7 +3977,7 @@ local function createTestPanel()
     S.updateTestPanel = refreshTestPanel
 
     uiConn(closePanelButton.Activated:Connect(guard("test-close", hideTestPanel)))
-    uiConn(testButton.Activated:Connect(guard("test-open", openTestPanel)))
+    uiConn(U.testButton.Activated:Connect(guard("test-open", openTestPanel)))
     uiConn(bNear.Activated:Connect(guard("target-nearest", function()
         if not S.rec then notify("Сначала начните запись.", true); return end
         if S.test.active or S.positionTest.active then notify("Сначала остановите тест.", true); return end
@@ -4095,7 +4101,7 @@ local function createPolygonPanel()
         ClipsDescendants = true, ZIndex = 44,
     }, root)
     corner(panel, 12); stroke(panel, LINE, 1)
-    uiRects[#uiRects + 1] = panel
+    U.rects[#U.rects + 1] = panel
 
     local title = mk("TextLabel", {
         Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 36),
@@ -4191,7 +4197,7 @@ local function createPolygonPanel()
     end
 
     uiConn(close.Activated:Connect(guard("poly-close", hide)))
-    uiConn(polyButton.Activated:Connect(guard("poly-open", open)))
+    uiConn(U.polyButton.Activated:Connect(guard("poly-open", open)))
     uiConn(bAssign.Activated:Connect(guard("poly-assign", function()
         if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
         ensureRecording(function() beginAssignMode() end)
@@ -4213,6 +4219,14 @@ do
     local okPoly, errPoly = pcall(createPolygonPanel)
     if not okPoly then recordError("polygon-panel", errPoly) end
 end
+return {
+    stopAllTests = stopAllTests,
+    monitorTests = monitorTests,
+    positionError = positionError,
+    clearPositionPreview = clearPositionPreview,
+}
+end
+local F = buildFeatures()
 
 local function boot()
 -- Lifecycle and UI wiring are kept in their own function so the main chunk
@@ -4223,18 +4237,18 @@ local function closeDiagnostics()
     local stopOk = true
     if S.test.active or S.positionTest.active or S.action or S.positionAction
         or S.poly or S.inputLock or S.positionPreview or S.assignMode then
-        stopOk = pcall(stopAllTests, "UI closed")
+        stopOk = pcall(F.stopAllTests, "UI closed")
     end
     if not stopOk then
         closeArmed = 0
-        bClose.Text = "Закрыть"
+        U.bClose.Text = "Закрыть"
         say("SYS", "close aborted: stopAll failed")
         notify("Закрытие отменено: не удалось безопасно остановить активные действия.", true)
         return
     end
     if not resolveInputLockForClose() then
         closeArmed = 0
-        bClose.Text = "Закрыть"
+        U.bClose.Text = "Закрыть"
         say("SYS", "close aborted: input release not confirmed")
         notify("Закрытие отменено: отпускание ввода НЕ подтверждено. Нажмите «Повторить отпуск»; если не удаётся — перезапустите экзекьютор/игру.", true)
         return
@@ -4317,7 +4331,7 @@ local function stopRecording()
     if not S.rec then notify("Запись уже остановлена.", true); return end
     if S.test.active or S.positionTest.active or S.action or S.positionAction
         or S.poly or S.inputLock or S.positionPreview or S.assignMode then
-        pcall(stopAllTests, "recording stopped")
+        pcall(F.stopAllTests, "recording stopped")
     end
     local now = os.clock()
     local segment = S.segs[#S.segs]
@@ -4341,7 +4355,7 @@ end
 local function clearJournal()
     if S.test.active or S.positionTest.active or S.action or S.positionAction
         or S.poly or S.inputLock or S.positionPreview or S.assignMode then
-        pcall(stopAllTests, "journal cleared")
+        pcall(F.stopAllTests, "journal cleared")
     end
     S.test.lastSummary, S.positionTest.lastSummary = nil, nil
     S.clipboardLargeSkips = 0
@@ -4374,14 +4388,14 @@ local function doClear()
     local now = os.clock()
     if now < clearArmed then
         clearArmed = 0
-        bClear.Text = "Очистить"
+        U.bClear.Text = "Очистить"
         clearJournal()
     else
         clearArmed = now + 3
-        bClear.Text = "Точно очистить?"
+        U.bClear.Text = "Точно очистить?"
         notify("Нажмите «Очистить» ещё раз в течение 3 секунд.", true)
         task.delay(3, function()
-            if not S.closed and os.clock() >= clearArmed then bClear.Text = "Очистить" end
+            if not S.closed and os.clock() >= clearArmed then U.bClear.Text = "Очистить" end
         end)
     end
 end
@@ -4393,10 +4407,10 @@ local function doClose()
         closeDiagnostics()
     else
         closeArmed = now + 3
-        bClose.Text = "Точно закрыть?"
+        U.bClose.Text = "Точно закрыть?"
         notify("Закрытие сотрёт несохранённый журнал. Нажмите ещё раз.", true)
         task.delay(3, function()
-            if not S.closed and os.clock() >= closeArmed then bClose.Text = "Закрыть" end
+            if not S.closed and os.clock() >= closeArmed then U.bClose.Text = "Закрыть" end
         end)
     end
 end
@@ -4411,13 +4425,13 @@ local function showReport()
 end
 
 -- wire main buttons
-uiConn(bStart.Activated:Connect(guard("start", function() if not S.rec then startRecording() end end)))
-uiConn(bStop.Activated:Connect(guard("stop", function() if S.rec then stopRecording() end end)))
-uiConn(bCopy.Activated:Connect(guard("copy", copyReport)))
-uiConn(bShow.Activated:Connect(guard("show", showReport)))
-uiConn(bClear.Activated:Connect(guard("clear", doClear)))
-uiConn(bClose.Activated:Connect(guard("close", doClose)))
-uiConn(remoteButton.Activated:Connect(guard("remote-toggle", toggleRemote)))
+uiConn(U.bStart.Activated:Connect(guard("start", function() if not S.rec then startRecording() end end)))
+uiConn(U.bStop.Activated:Connect(guard("stop", function() if S.rec then stopRecording() end end)))
+uiConn(U.bCopy.Activated:Connect(guard("copy", copyReport)))
+uiConn(U.bShow.Activated:Connect(guard("show", showReport)))
+uiConn(U.bClear.Activated:Connect(guard("clear", doClear)))
+uiConn(U.bClose.Activated:Connect(guard("close", doClose)))
+uiConn(U.remoteButton.Activated:Connect(guard("remote-toggle", toggleRemote)))
 
 -- No hook is installed at load. Remote diagnostics are opt-in and default off.
 refreshRemoteApi()
@@ -4434,7 +4448,7 @@ genv.__GloryBoundDiagnostic = api
 
 local function updateStatus()
     if S.closed then return end
-    monitorTests()
+    F.monitorTests()
     local now = os.clock()
     if S.assignMode and (S.inputLock or now > (S.assignUntil or 0)) then
         S.assignMode, S.assignUntil = false, nil
@@ -4444,13 +4458,13 @@ local function updateStatus()
         local preview = S.positionPreview
         local target = preview.targetModel and enemyByModel[preview.targetModel] or nil
         if now - preview.at > POSITION_PREVIEW_TIMEOUT then
-            clearPositionPreview("preview timeout")
+            F.clearPositionPreview("preview timeout")
             notify("Предпросмотр позиции истёк; перемещение не выполнено.", true)
         elseif not S.rec or S.targetModel ~= preview.targetModel
             or currentRoot ~= preview.root or currentHum ~= preview.hum
             or not currentHum or currentHum.Health <= 0 or S.deaths > preview.startDeaths
             or not target or target.kind ~= "npc" or not target.hum or target.hum.Health <= 0 then
-            clearPositionPreview("target/character changed")
+            F.clearPositionPreview("target/character changed")
             notify("Цель/персонаж изменились; предпросмотр отменён, другой NPC не подставляется.", true)
         end
     end
@@ -4461,8 +4475,8 @@ local function updateStatus()
         if now - session.start > 60 then keySessions[input] = nil end
     end
     if S.notify and now < S.notifyAt then
-        status.Text = (S.notifyBad and "! " or "> ") .. S.notify
-        status.TextColor3 = S.notifyBad and Color3.fromRGB(255, 150, 150) or TEXT
+        U.status.Text = (S.notifyBad and "! " or "> ") .. S.notify
+        U.status.TextColor3 = S.notifyBad and Color3.fromRGB(255, 150, 150) or TEXT
     else
         local totalMs = 0
         for _, segment in ipairs(S.segs) do
@@ -4471,13 +4485,13 @@ local function updateStatus()
         end
         local death = S.deaths > 0 and (" · смертей " .. S.deaths) or ""
         if S.rec then
-            status.Text = string.format("● ЗАПИСЬ %s · событий %d/%d\nпропущено %d · ошибок %d%s",
+            U.status.Text = string.format("● ЗАПИСЬ %s · событий %d/%d\nпропущено %d · ошибок %d%s",
                 clockText(totalMs), S.count, CAP, skipTotal(), S.errCount, death)
-            status.TextColor3 = Color3.fromRGB(155, 235, 170)
+            U.status.TextColor3 = Color3.fromRGB(155, 235, 170)
         else
-            status.Text = string.format("■ ОСТАНОВЛЕНО · событий %d/%d\nпропущено %d · ошибок %d%s",
+            U.status.Text = string.format("■ ОСТАНОВЛЕНО · событий %d/%d\nпропущено %d · ошибок %d%s",
                 S.count, CAP, skipTotal(), S.errCount, death)
-            status.TextColor3 = MUTED
+            U.status.TextColor3 = MUTED
         end
     end
     local animState = (S.tags.ANIM or 0) > 0 and "OK" or (S.everAnim and "набл" or "--")
@@ -4504,7 +4518,7 @@ local function updateStatus()
         local ptarget = S.positionTest.targetModel and enemyByModel[S.positionTest.targetModel] or nil
         if ptarget then
             local _, pd, pdy, _, pfull = targetMetrics(ptarget)
-            local perr = positionError(ptarget)
+            local perr = F.positionError(ptarget)
             targetLine = string.format("POS %s d%s dy%s r%s H%s err%s",
                 ptarget.label,
                 pd and string.format("%.1f", pd) or "?",
@@ -4517,24 +4531,24 @@ local function updateStatus()
     if S.test.active then
         capsText = capsText .. " · T:" .. S.test.mode
     end
-    capsLabel.Text = targetLine .. "\n" .. capsText
+    U.capsLabel.Text = targetLine .. "\n" .. capsText
     updateRemoteButton()
     if S.test.active or S.positionTest.active or S.action or S.positionAction or S.poly
         or S.inputLock or S.positionPreview or S.assignMode then
-        mini.Text = "STOP"
-        mini.BackgroundColor3 = RED
+        U.mini.Text = "STOP"
+        U.mini.BackgroundColor3 = RED
     elseif S.rec then
-        mini.Text = "● REC"
-        mini.BackgroundColor3 = Color3.fromRGB(130, 42, 42)
+        U.mini.Text = "● REC"
+        U.mini.BackgroundColor3 = Color3.fromRGB(130, 42, 42)
     else
-        mini.Text = "DIAG"
-        mini.BackgroundColor3 = BLUE
+        U.mini.Text = "DIAG"
+        U.mini.BackgroundColor3 = BLUE
     end
     if S.testUI.panel and S.testUI.panel.Visible and S.updateTestPanel then
         pcall(S.updateTestPanel)
     end
     if S.updatePolygonPanel then pcall(S.updatePolygonPanel) end
-    bStart.Active, bStop.Active = not S.rec, S.rec
+    U.bStart.Active, U.bStop.Active = not S.rec, S.rec
 end
 S.startRecording = startRecording
 
