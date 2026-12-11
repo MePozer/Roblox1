@@ -7,7 +7,7 @@ local Workspace = game:GetService("Workspace")
 local UIS = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
 
-local VERSION = "1.10"
+local VERSION = "1.11"
 local notify
 local PLACE_ID = tostring(game.PlaceId)
 local CAP = 3000
@@ -35,6 +35,7 @@ local POSITION_PREVIEW_TIMEOUT = 15
 local SPIN_CAL_TIMEOUT = 10
 local SPIN_MIN_HOLD = 10
 local SPIN_MAX_HOLD = 3000
+local HOLD_CHANGE_STEP = 0.05
 local T0 = os.clock()
 local WALL_START = "?"
 
@@ -125,8 +126,11 @@ local S = {
     assignMode = false, assignUntil = nil, inputLock = nil, positionPreview = nil,
     tapMs = 80, spinHoldMs = 700, spinCalibratedMs = nil, spinCalibratedFor = nil,
     spinCalibrationResult = "не калибровалось", spinCalibrationError = false,
-    calibration = nil, lastSpinPlanned = nil, lastSpinActual = nil, lastSpinStage = nil,
+    calibration = nil, spinPoint = nil, lastSpinPlanned = nil, lastSpinActual = nil, lastSpinStage = nil,
     lastSpinResult = nil, lastNormalResult = nil,
+    manualProbe = nil, autoProbe = nil, lastManualProbe = nil, lastAutoProbe = nil,
+    buttonProbeConns = {}, buttonProbeId = nil,
+    spinBackend = nil, spinBackendName = "none", spinBackendWhy = "",
     action = nil, positionAction = nil,
     poly = nil, polyResult = "Полигон: тест не запускался.",
     clipboardLargeSkips = 0,
@@ -584,6 +588,7 @@ do
     local layerCollector = playerGui -- Instance: PlayerGui is a LayerCollector for game UI
     local touchId = 1
     local beginState = (Enum.UserInputState.Begin and Enum.UserInputState.Begin.Value) or 0
+    local changeState = (Enum.UserInputState.Change and Enum.UserInputState.Change.Value) or 1
     local endState = (Enum.UserInputState.End and Enum.UserInputState.End.Value) or 2
 
     if hasVimButton then
@@ -600,7 +605,7 @@ do
             return apiCall(vim.SendMouseButtonEvent, "up", vim, x, y, 0, false, layerCollector, 0)
         end
         backends["VIM-mouse"] = {
-            name = "VIM-mouse", hold = true,
+            name = "VIM-mouse", hold = true, holdKind = "mouse",
             down = vimDown, up = vimUp,
             click = function(x, y)
                 local ok, err, stage = vimDown(x, y)
@@ -613,15 +618,23 @@ do
     end
 
     if hasVimTouch then
+        local touchActive = false
         local function touchDown(x, y)
-            return apiCall(vim.SendTouchEvent, "down", vim, touchId, beginState, x, y)
+            local ok, err, stage = apiCall(vim.SendTouchEvent, "down", vim, touchId, beginState, x, y)
+            if ok then touchActive = true end
+            return ok, err, stage
+        end
+        local function touchChange(x, y)
+            if not touchActive then return true end
+            return apiCall(vim.SendTouchEvent, "change", vim, touchId, changeState, x, y)
         end
         local function touchUp(x, y)
+            touchActive = false
             return apiCall(vim.SendTouchEvent, "up", vim, touchId, endState, x, y)
         end
         backends["VIM-touch"] = {
-            name = "VIM-touch", hold = true,
-            down = touchDown, up = touchUp,
+            name = "VIM-touch", hold = true, holdKind = "touch",
+            down = touchDown, up = touchUp, change = touchChange,
             click = function(x, y)
                 local ok, err, stage = touchDown(x, y)
                 if not ok then return nil, err, stage end
@@ -648,7 +661,7 @@ do
             return true
         end
         backends["mouse-abs"] = {
-            name = "mouse-abs", hold = hasHold,
+            name = "mouse-abs", hold = hasHold, holdKind = "mouse",
             down = mouseDown, up = mouseUp,
             click = function(x, y)
                 local moved, moveErr = move(x, y)
@@ -681,6 +694,10 @@ do
     end
     caps.inputInjection = preferred or "none"
     caps.inputDetected = table.concat(order, ",")
+    S.spinBackend = backends["VIM-touch"]
+    S.spinBackendName = S.spinBackend and "VIM-touch" or "none"
+    S.spinBackendWhy = S.spinBackend and "touch Begin/Change/End"
+        or "VIM-touch недоступен: Spin hold не отправляется"
 end
 
 local function sensitiveName(object)
@@ -1380,6 +1397,148 @@ end
 
 local touchSessions, keySessions = {}, {}
 
+-- Event probes: what the assigned GuiButton actually receives for a manual
+-- touch and for a synthetic hold. They do not alter or block game input.
+local function newProbe(kind)
+    return {
+        kind = kind, start = os.clock(), done = false, counts = {}, order = {},
+        attrs = {}, reason = nil,
+    }
+end
+
+local function probeTarget()
+    if S.autoProbe and not S.autoProbe.done then return S.autoProbe end
+    if S.manualProbe and not S.manualProbe.done then return S.manualProbe end
+    return nil
+end
+
+local function finishProbe(probe, reason)
+    if not probe or probe.done then return end
+    probe.done = true
+    probe.endAt = os.clock()
+    probe.reason = reason or "done"
+    if probe.kind == "manual" then
+        S.lastManualProbe = probe
+        if S.manualProbe == probe then S.manualProbe = nil end
+    else
+        S.lastAutoProbe = probe
+        if S.autoProbe == probe then S.autoProbe = nil end
+    end
+end
+
+local function recordProbeEvent(event, input, gameProcessed, x, y, clickCount)
+    local probe = probeTarget()
+    if not probe then return end
+    local at = os.clock()
+    probe.counts[event] = (probe.counts[event] or 0) + 1
+    local inputType, inputState, position = "nil", "nil", nil
+    if input then
+        pcall(function() inputType = tostring(input.UserInputType) end)
+        pcall(function() inputState = tostring(input.UserInputState) end)
+        pcall(function() position = input.Position end)
+    end
+    if #probe.order < 20 then
+        probe.order[#probe.order + 1] = string.format("%s+%d", event,
+            math.floor((at - probe.start) * 1000 + 0.5))
+    end
+    local posText = "?"
+    if typeof(position) == "Vector2" then
+        posText = string.format("%.0f,%.0f", position.X, position.Y)
+    elseif type(x) == "number" and type(y) == "number" then
+        posText = string.format("%.0f,%.0f", x, y)
+    end
+    say("BTNEVT", string.format(
+        "%s %s +%dms type=%s state=%s pos=%s gp=%s click=%s",
+        probe.kind, event, math.floor((at - probe.start) * 1000 + 0.5),
+        inputType, inputState, posText, tostring(gameProcessed), tostring(clickCount or "—")))
+end
+
+local function recordProbeAttr(name, value)
+    local lower = string.lower(tostring(name or ""))
+    local interesting = lower == "bag_chargeat" or lower == "move"
+        or lower == "moveduration" or lower:find("charge", 1, true) ~= nil
+    if not interesting then return end
+    local probe = probeTarget()
+    if not probe then return end
+    local entry = probe.attrs[name]
+    if not entry then
+        entry = { count = 0, firstAt = os.clock(), last = nil }
+        probe.attrs[name] = entry
+    end
+    entry.count = entry.count + 1
+    entry.last = value
+    entry.lastAt = os.clock()
+    say("PROBEATTR", string.format("%s %s=%s", probe.kind, clean(name, 30), fmtVal(value, 0)))
+end
+
+local function detachButtonProbe()
+    disconnectList(S.buttonProbeConns or {})
+    S.buttonProbeConns = {}
+    S.buttonProbeId = nil
+end
+
+local function attachButtonProbe(button)
+    detachButtonProbe()
+    if not button then return end
+    S.buttonProbeId = safeObjectId(button, "B")
+    local function add(eventName, callback)
+        local ok, connection = pcall(function()
+            return button[eventName]:Connect(guard("button-probe", callback))
+        end)
+        if ok and connection then S.buttonProbeConns[#S.buttonProbeConns + 1] = connection end
+    end
+    add("InputBegan", function(input, gameProcessed)
+        recordProbeEvent("InputBegan", input, gameProcessed, nil, nil, nil)
+    end)
+    add("InputEnded", function(input, gameProcessed)
+        recordProbeEvent("InputEnded", input, gameProcessed, nil, nil, nil)
+    end)
+    add("InputChanged", function(input, gameProcessed)
+        recordProbeEvent("InputChanged", input, gameProcessed, nil, nil, nil)
+    end)
+    add("MouseButton1Down", function(x, y)
+        recordProbeEvent("MouseButton1Down", nil, nil, x, y, nil)
+    end)
+    add("MouseButton1Up", function(x, y)
+        recordProbeEvent("MouseButton1Up", nil, nil, x, y, nil)
+    end)
+    add("MouseButton1Click", function()
+        recordProbeEvent("MouseButton1Click", nil, nil, nil, nil, nil)
+    end)
+    add("Activated", function(input, clickCount)
+        recordProbeEvent("Activated", input, nil, nil, nil, clickCount)
+    end)
+end
+
+S.probeCount = function(probe, event)
+    return probe and probe.counts and probe.counts[event] or 0
+end
+
+S.probeAttrCount = function(probe, wanted)
+    if not probe or not probe.attrs then return 0 end
+    local lower = string.lower(wanted)
+    for name, entry in pairs(probe.attrs) do
+        if string.lower(tostring(name)) == lower then return entry.count or 0 end
+    end
+    return 0
+end
+
+S.probeBrief = function(probe)
+    if not probe then return "—" end
+    local c = probe.counts or {}
+    return string.format("IB%d IE%d M%d/%d A%d Chg%d Mov%d",
+        c.InputBegan or 0, c.InputEnded or 0,
+        c.MouseButton1Down or 0, c.MouseButton1Up or 0,
+        c.Activated or 0, S.probeAttrCount(probe, "BAG_ChargeAt"),
+        S.probeAttrCount(probe, "Move") + S.probeAttrCount(probe, "MoveDuration"))
+end
+
+S.newProbe = newProbe
+S.finishProbe = finishProbe
+S.recordProbeAttr = recordProbeAttr
+S.attachButtonProbe = attachButtonProbe
+S.detachButtonProbe = detachButtonProbe
+
 local function setupInput()
     touchSessions, keySessions = {}, {}
     S.inputOK = false
@@ -1410,6 +1569,7 @@ local function setupInput()
                         insetX = insetX, insetY = insetY,
                     }
                     S.assignMode, S.assignUntil = false, nil
+                    S.spinPoint = nil
                     if previousId ~= buttonId and S.spinCalibratedFor then
                         S.spinCalibratedMs, S.spinCalibratedFor = nil, nil
                         S.spinHoldMs = 700
@@ -1425,6 +1585,9 @@ local function setupInput()
                         viewport and math.floor(viewport.Y) or 0
                     ))
                     notify("Кнопка " .. buttonId .. " назначена вручную. Это не доказательство атаки.")
+                    if S.attachButtonProbe then S.attachButtonProbe(button) end
+                    S.manualProbe, S.autoProbe, S.lastManualProbe, S.lastAutoProbe = nil, nil, nil, nil
+                    S.spinPoint = nil
                 end
                 local session = { id = buttonId, class = className, start = os.clock(), logged = false,
                     kind = kind == Enum.UserInputType.Touch and "touch" or "click" }
@@ -1432,6 +1595,7 @@ local function setupInput()
                 if S.calibration and S.calibration.active and S.calibration.buttonId == buttonId then
                     S.calibration.downAt = os.clock()
                     S.calibration.input = input
+                    S.spinPoint = { x = input.Position.X, y = input.Position.Y }
                     S.spinCalibrationResult = "ожидание отпускания " .. buttonId
                     say("CAL", "spin_down " .. buttonId)
                 end
@@ -1468,6 +1632,10 @@ local function setupInput()
                 S.spinHoldMs = math.clamp(held, 10, 3000)
                 S.spinCalibrationResult = string.format("измерено %dms для %s", held, session.id)
                 S.spinCalibrationError = false
+                if S.manualProbe then
+                    S.manualProbe.tailUntil = os.clock() + 0.30
+                    S.manualProbe.tailReason = "manual_tail"
+                end
                 S.calibration = nil
                 say("CAL", string.format("spin_hold measured=%dms button=%s", held, session.id))
                 notify(string.format("Spin hold: %dms (%s). План обновлён.", held, session.id))
@@ -1564,8 +1732,9 @@ local function watchAttrs(instance, label, list)
     if watchedAttrs[instance] then return end
     local handler = guard("attr", function(name)
         if not S.rec or ignoredAttr(name) then return end
-        if not allow("attr", label .. "." .. tostring(name), 4, 12) then return end
         local value = instance:GetAttribute(name)
+        if S.recordProbeAttr then pcall(S.recordProbeAttr, name, value) end
+        if not allow("attr", label .. "." .. tostring(name), 4, 12) then return end
         say("ATTR", string.format("%s %s=%s", label, clean(name, 30), fmtVal(value, 0)))
     end)
     local ok, connection = pcall(function() return instance.AttributeChanged:Connect(handler) end)
@@ -2575,9 +2744,10 @@ local function buildReport()
         caps.writeOK == true and "успешно" or (caps.writeOK == false and "ошибка" or "не проверялся"),
         caps.writeOK == false and ("; " .. clean(caps.writeErr, 80)) or ""))
     add("[OK] Интерфейс: " .. (caps.gethui and "gethui (скрытый)" or "PlayerGui (fallback)"))
-    add(string.format("[%s] Input: selected=%s; detected=%s; только явные одиночные тесты",
+    add(string.format("[%s] Input: selected=%s; spin_hold=%s; detected=%s; только явные одиночные тесты",
         caps.inputInjection ~= "none" and "есть" or "НЕТ",
-        caps.inputInjection, caps.inputDetected ~= "" and caps.inputDetected or "none"))
+        caps.inputInjection, S.spinBackendName or "none",
+        caps.inputDetected ~= "" and caps.inputDetected or "none"))
 
     add("")
     add("=== Тест атаки и позиции ===")
@@ -2599,6 +2769,11 @@ local function buildReport()
         clean(S.lastSpinResult or "—", 100)))
     add("P калибровка: " .. clean(S.spinCalibrationResult or "—", 120) ..
         (S.spinCalibrationError and " (ошибка/требуется повтор)" or ""))
+    add("P BTN probe: manual=" .. (S.probeBrief and S.probeBrief(S.lastManualProbe) or "—")
+        .. "; auto=" .. (S.probeBrief and S.probeBrief(S.lastAutoProbe) or "—"))
+    local manualOrder = S.lastManualProbe and table.concat(S.lastManualProbe.order or {}, ",") or "—"
+    local autoOrder = S.lastAutoProbe and table.concat(S.lastAutoProbe.order or {}, ",") or "—"
+    add("P BTN order: manual=" .. clean(manualOrder, 140) .. "; auto=" .. clean(autoOrder, 140))
     if S.inputLock then
         add("INPUT LOCK: отпускание не подтверждено; повторные действия заблокированы: " ..
             clean(S.inputLock.reason, 120))
@@ -2997,6 +3172,7 @@ end
 local function buildFeatures()
 local function cancelSpinCalibration(reason)
     if not S.calibration then return false end
+    if S.manualProbe and S.finishProbe then S.finishProbe(S.manualProbe, reason or "cancelled") end
     S.calibration = nil
     S.spinCalibrationResult = "ошибка: " .. tostring(reason or "stop")
     S.spinCalibrationError = true
@@ -3284,8 +3460,10 @@ local function runSingleAttack(kind)
         notify("Кнопка/координаты устарели: " .. tostring(validationReason) .. ". Назначьте заново.", true)
         return
     end
-    if kind == "spin" and not backend.hold then
-        notify("Backend не поддерживает удержание/отпускание.", true); return
+    local holdBackend = kind == "spin" and S.spinBackend or backend
+    if kind == "spin" and (not holdBackend or not holdBackend.hold) then
+        notify("Spin hold backend (VIM-touch) недоступен; обычный удар не отправляется.", true)
+        return
     end
     if kind ~= "spin" and not backend.click and not backend.hold then
         notify("Backend не поддерживает клик.", true); return
@@ -3299,13 +3477,13 @@ local function runSingleAttack(kind)
     U.setCollapsed(true)
     local action = {
         kind = kind, cancelled = false, down = false,
-        x = button.x, y = button.y, backend = backend,
+        x = button.x, y = button.y, backend = holdBackend,
         buttonId = button.id, startedAt = os.clock(),
     }
     S.action = action
     say("ACT", string.format(
         "single_start kind=%s btn=%s class=%s backend=%s x=%.0f y=%.0f; no_loop",
-        kind, button.id, button.class, backend.name, button.x, button.y
+        kind, button.id, button.class, holdBackend.name, button.x, button.y
     ))
     task.spawn(function()
         task.wait(0.15)
@@ -3332,10 +3510,24 @@ local function runSingleAttack(kind)
         end
         local ok, err, stage
         if kind == "spin" then
-            ok, err, stage = safeInput(backend.down, action.x, action.y)
+            ok, err, stage = safeInput(holdBackend.down, action.x, action.y)
             if ok then
                 action.down = true
-                task.wait(math.max(0.1, (S.spinHoldMs or 700) / 1000))
+                local holdStart = os.clock()
+                while not action.cancelled do
+                    local remaining = ((S.spinHoldMs or 700) / 1000) - (os.clock() - holdStart)
+                    if remaining <= 0 then break end
+                    task.wait(math.min(HOLD_CHANGE_STEP, remaining))
+                    if action.cancelled then break end
+                    if holdBackend.change then
+                        local changed, changeErr, changeStage = safeInput(
+                            holdBackend.change, action.x, action.y)
+                        if not changed then
+                            say("ACT", "change_failed stage=" .. tostring(changeStage or "change") ..
+                                " " .. clean(changeErr, 100))
+                        end
+                    end
+                end
                 if action.cancelled then
                     if action.down then releaseAction(action, "spin cancelled") end
                     if S.action == action then S.action = nil end
@@ -3628,6 +3820,9 @@ local function cancelPoly(reason)
     poly.active = false
     S.polyResult = "Полигон: остановлено (" .. tostring(reason or "STOP") .. ")" ..
         (S.inputLock and "; INPUT LOCK" or "; отпускание подтверждено")
+    if poly.kind == "spin" and S.autoProbe and S.finishProbe then
+        S.finishProbe(S.autoProbe, "cancelled")
+    end
     say("POLY", "stop reason=" .. tostring(reason or "STOP") ..
         "; input_lock=" .. tostring(S.inputLock ~= nil) ..
         "; release_stage=" .. tostring(releaseStage or (releaseOk and "ok" or "?")))
@@ -3648,6 +3843,7 @@ local function runPolygonAttack(kind)
         S.lastSpinPlanned = math.clamp(math.floor((S.spinHoldMs or 700) + 0.5), SPIN_MIN_HOLD, SPIN_MAX_HOLD)
         S.lastSpinActual, S.lastSpinStage = nil, nil
         S.lastSpinResult = "не запущен: проверка предусловий"
+        S.lastAutoProbe = nil
     end
     local backend = S.inputBackend
     if not backend then notify("Input: none — ввод недоступен.", true); return end
@@ -3659,11 +3855,30 @@ local function runPolygonAttack(kind)
         notify("Кнопка/координаты устарели: " .. tostring(why) .. ". Назначьте заново.", true)
         return
     end
-    if kind == "spin" and not backend.hold then notify("Backend не поддерживает hold.", true); return end
+    local holdBackend = backend
+    if kind == "spin" then holdBackend = S.spinBackend end
+    if kind == "spin" and (not holdBackend or not holdBackend.hold) then
+        notify("Spin hold backend недоступен; обычный удар не отправляется.", true); return
+    end
     if kind ~= "spin" and not backend.click and not backend.hold then notify("Backend не поддерживает click.", true); return end
+    if kind == "spin" and S.newProbe then
+        S.autoProbe = S.newProbe("auto")
+        S.lastAutoProbe = nil
+    end
     local holdMs = math.clamp(math.floor((S.spinHoldMs or 700) + 0.5), SPIN_MIN_HOLD, SPIN_MAX_HOLD)
+    local inputX, inputY = button.x, button.y
+    if kind == "spin" and S.spinPoint then
+        inputX, inputY = S.spinPoint.x, S.spinPoint.y
+    elseif kind == "spin" and button.button then
+        pcall(function()
+            local pos, size = button.button.AbsolutePosition, button.button.AbsoluteSize
+            if typeof(pos) == "Vector2" and typeof(size) == "Vector2" then
+                inputX, inputY = pos.X + size.X / 2, pos.Y + size.Y / 2
+            end
+        end)
+    end
     local poly = { active = true, kind = kind, cancelled = false, down = false,
-        backend = backend, x = button.x, y = button.y, buttonId = button.id,
+        backend = holdBackend, x = inputX, y = inputY, buttonId = button.id,
         startDeaths = S.deaths, startRoot = currentRoot, startedAt = os.clock(),
         holdMs = holdMs, downAt = nil }
     S.poly = poly
@@ -3675,8 +3890,10 @@ local function runPolygonAttack(kind)
         S.lastNormalResult = nil
     end
     S.polyResult = (kind == "spin" and "Spin" or "Обычная") .. ": выполняется..."
-    say("POLY", string.format("start kind=%s btn=%s backend=%s hold=%d; target=none; no_movement; one_action",
-        kind, button.id, backend.name, kind == "spin" and holdMs or 0))
+    say("POLY", string.format(
+        "start kind=%s btn=%s backend=%s hold=%d point=%.0f,%.0f assigned=%.0f,%.0f; target=none; no_movement; one_action",
+        kind, button.id, holdBackend.name, kind == "spin" and holdMs or 0,
+        inputX, inputY, button.x, button.y))
     if S.hidePolygonPanel then pcall(S.hidePolygonPanel) end
     U.setCollapsed(true)
     task.spawn(function()
@@ -3693,6 +3910,7 @@ local function runPolygonAttack(kind)
                 S.lastSpinStage = nil
                 S.lastSpinActual = nil
                 S.lastSpinResult = "не запущен: кнопка устарела (" .. clean(validWhy, 60) .. ")"
+                if S.autoProbe and S.finishProbe then S.finishProbe(S.autoProbe, "validation_failed") end
             end
             say("POLY", "validation_failed " .. clean(validWhy, 100))
             S.poly = nil
@@ -3700,7 +3918,7 @@ local function runPolygonAttack(kind)
             return
         end
         if kind == "spin" then
-            local ok, err, stage = safeInput(backend.down, poly.x, poly.y)
+            local ok, err, stage = safeInput(holdBackend.down, poly.x, poly.y)
             if ok then
                 poly.down = true
                 poly.downAt = os.clock()
@@ -3712,7 +3930,21 @@ local function runPolygonAttack(kind)
                     if S.poly == poly then S.poly = nil end
                     return
                 end
-                task.wait(math.max(0.01, poly.holdMs / 1000))
+                local holdStart = os.clock()
+                while not poly.cancelled do
+                    local remaining = (poly.holdMs / 1000) - (os.clock() - holdStart)
+                    if remaining <= 0 then break end
+                    task.wait(math.min(HOLD_CHANGE_STEP, remaining))
+                    if poly.cancelled then break end
+                    if holdBackend.change then
+                        local changed, changeErr, changeStage = safeInput(
+                            holdBackend.change, poly.x, poly.y)
+                        if not changed then
+                            say("POLY", "change_failed stage=" .. tostring(changeStage or "change") ..
+                                " " .. clean(changeErr, 100))
+                        end
+                    end
+                end
                 local beforeUp = os.clock()
                 poly.actualMs = math.floor((beforeUp - poly.downAt) * 1000 + 0.5)
                 S.lastSpinActual = poly.actualMs
@@ -3730,13 +3962,35 @@ local function runPolygonAttack(kind)
                     say("POLY", "release_failed stage=" .. tostring(S.lastSpinStage) ..
                         " " .. clean(releaseErr, 120))
                 else
+                    task.wait(0.20)
+                    if poly.cancelled or S.poly ~= poly then
+                        if S.poly == poly then S.poly = nil end
+                        return
+                    end
                     S.lastSpinStage = nil
-                    S.lastSpinResult = string.format(
-                        "down+up отправлены; факт %dms; Spin/попадание НЕ подтверждены", poly.actualMs or 0)
-                    S.polyResult = "Spin: down+up без ошибки; попадание НЕ подтверждено"
+                    local probe = S.autoProbe
+                    local holdSeen = S.probeCount and (S.probeCount(probe, "InputBegan") > 0
+                        or S.probeCount(probe, "MouseButton1Down") > 0) or false
+                    local upSeen = S.probeCount and (S.probeCount(probe, "InputEnded") > 0
+                        or S.probeCount(probe, "MouseButton1Up") > 0) or false
+                    local chargeSeen = S.probeAttrCount and S.probeAttrCount(probe, "BAG_ChargeAt") > 0 or false
+                    if not holdSeen then
+                        S.lastSpinResult = "Hold нет; Spin не доказан"
+                        S.polyResult = "Spin: hold не наблюдался на кнопке; обычный удар возможен"
+                    elseif not upSeen then
+                        S.lastSpinResult = "Up нет; Spin не доказан"
+                        S.polyResult = "Spin: up не наблюдался на кнопке; Spin не подтверждён"
+                    elseif chargeSeen then
+                        S.lastSpinResult = "Btn down/up + BAG; Spin не доказан"
+                        S.polyResult = "Spin: down/up + BAG_ChargeAt; визуальный Spin не доказан"
+                    else
+                        S.lastSpinResult = "Btn down/up; BAG нет; Spin не доказан"
+                        S.polyResult = "Spin: down/up без BAG_ChargeAt; Spin не подтверждён"
+                    end
                     say("POLY", string.format(
-                        "input_sent kind=spin planned=%dms actual=%dms; activation=unverified",
-                        poly.holdMs, poly.actualMs or 0))
+                        "input_sent kind=spin backend=%s planned=%dms actual=%dms button=%s; activation=unverified",
+                        holdBackend.name, poly.holdMs, poly.actualMs or 0,
+                        S.probeBrief and S.probeBrief(probe) or "no_probe"))
                 end
             else
                 S.lastSpinStage = stage or "down"
@@ -3781,6 +4035,9 @@ local function runPolygonAttack(kind)
         poly.active = false
         poly.down = false
         if S.poly == poly then S.poly = nil end
+        if kind == "spin" and S.autoProbe and S.finishProbe then
+            S.finishProbe(S.autoProbe, "test_end")
+        end
         say("POLY", "done kind=" .. tostring(kind) .. "; result=" .. clean(S.polyResult, 140))
         notify(S.polyResult, S.inputLock ~= nil)
         if not S.closed and S.openPolygonPanel then pcall(S.openPolygonPanel) end
@@ -4344,15 +4601,15 @@ local function createPolygonPanel()
         TextColor3 = TEXT, TextSize = 11, Font = Enum.Font.SourceSansBold, ZIndex = 45,
     }, panel); corner(bPlus, 7)
     local bStop = mk("TextButton", {
-        Position = UDim2.fromOffset(10, 290), Size = UDim2.new(1, -20, 0, 40),
+        Position = UDim2.fromOffset(10, 288), Size = UDim2.new(1, -20, 0, 34),
         BackgroundColor3 = RED, BorderSizePixel = 0, Text = "СТОП",
         TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 16, Font = Enum.Font.SourceSansBold, ZIndex = 45,
     }, panel); corner(bStop, 8)
     local note = mk("TextLabel", {
-        Position = UDim2.fromOffset(10, 332), Size = UDim2.new(1, -20, 0, 24),
+        Position = UDim2.fromOffset(10, 324), Size = UDim2.new(1, -20, 0, 32),
         BackgroundTransparency = 1,
-        Text = "Одно действие, без NPC/перемещения. Калибровка: вручную удержите и отпустите кнопку. Ошибка API не равна успеху Spin.",
-        TextColor3 = MUTED, TextSize = 9, Font = Enum.Font.SourceSans,
+        Text = "Ручная/Авто: B/E=InputBegan/Ended, M=Mouse, A=Act, Chg=Charge.",
+        TextColor3 = MUTED, TextSize = 8, Font = Enum.Font.SourceSans,
         TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
         TextWrapped = true, ZIndex = 45,
     }, panel)
@@ -4377,16 +4634,24 @@ local function createPolygonPanel()
         local factText = S.lastSpinActual and (tostring(S.lastSpinActual) .. "ms") or "—"
         local stageText = S.lastSpinStage or "—"
         local resultText = clean(S.lastSpinResult or "—", 58)
+        local spinName = S.spinBackendName or "none"
         status.Text = string.format(
-            "Input: %s | B: %s\nHold: %dms | Калибр: %s\nАвто: план %s / факт %s\nИтог: %s\nStage: %s | Lock: %s | rec: %s",
-            inputName, buttonName, holdMs, calText, planText, factText, resultText, stageText, lockName, recName
+            "Input: %s | B: %s\nSpin: %s | Hold: %dms\nКалибр: %s\nАвто: план %s / факт %s\nИтог: %s\nStage: %s | Lock: %s | rec: %s",
+            inputName, buttonName, spinName, holdMs, calText, planText, factText,
+            resultText, stageText, lockName, recName
         )
+        local manualProbe = S.manualProbe or S.lastManualProbe
+        local autoProbe = S.autoProbe or S.lastAutoProbe
+        local manualText = S.manualProbe and "идет" or (S.probeBrief and S.probeBrief(manualProbe) or "—")
+        local autoText = S.autoProbe and "идет" or (S.probeBrief and S.probeBrief(autoProbe) or "—")
+        note.Text = string.format("Ручная: %s\nАвто: %s\nIB/IE=Input M=Mouse A=Act Chg/Mov=Attr",
+            manualText, autoText)
         bInput.Text = "Input: " .. inputName .. " (сменить)"
         bAssign.Text = S.assignMode and "Жду нажатие кнопки..." or "Назначить атаку"
         bAssign.BackgroundColor3 = S.assignMode and GREEN or BLUE
         local busy = S.poly or S.calibration or S.assignMode or S.inputLock
         bNormal.BackgroundColor3 = (S.inputBackend and S.attackButton and not busy) and GREEN or GRAY
-        bSpin.BackgroundColor3 = (S.inputBackend and S.attackButton and not busy) and BLUE or GRAY
+        bSpin.BackgroundColor3 = (S.spinBackend and S.attackButton and not busy) and BLUE or GRAY
         bSpin.Text = string.format("Тест Spin\n%dms", holdMs)
         bCal.Text = S.calibration and "Жду down/up..." or "Запомнить Spin (ручной)"
         bCal.BackgroundColor3 = (not busy or S.calibration) and PURPLE or GRAY
@@ -4467,6 +4732,13 @@ local function createPolygonPanel()
                 active = true, started = os.clock(), buttonId = button.id,
                 buttonClass = button.class, x = button.x, y = button.y,
             }
+            if S.newProbe then
+                if S.manualProbe and S.finishProbe then
+                    S.finishProbe(S.manualProbe, "replaced")
+                end
+                S.manualProbe = S.newProbe("manual")
+                S.lastManualProbe = nil
+            end
             S.spinCalibrationResult = "ожидание down/up " .. button.id
             S.spinCalibrationError = false
             say("CAL", string.format(
@@ -4562,6 +4834,7 @@ local function closeDiagnostics()
         disconnectObservers()
     end
     S.remoteEnabled = false
+    if S.detachButtonProbe then S.detachButtonProbe() end
     local released, releaseErr = releaseRemoteHook("close UI")
     if not released then
         local warning = "Close: remote hook не снят безопасно: " .. tostring(releaseErr or S.remoteReleaseState)
@@ -4595,6 +4868,7 @@ local function startRecording()
     S.calibration = nil
     S.lastSpinPlanned, S.lastSpinActual, S.lastSpinStage, S.lastSpinResult = nil, nil, nil, nil
     S.lastNormalResult = nil
+    S.manualProbe, S.autoProbe, S.lastManualProbe, S.lastAutoProbe = nil, nil, nil, nil
     S.features.normal, S.features.spin, S.features.blessing, S.features.hold = false, false, false, false
     resetStringIds()
     local generation = S.gen
@@ -4627,6 +4901,9 @@ local function startRecording()
     else
         say("SYS", "персонаж отсутствует; ждём CharacterAdded")
     end
+    if S.attachButtonProbe and S.attackButton and S.attackButton.button then
+        S.attachButtonProbe(S.attackButton.button)
+    end
     notify("Запись начата. Можно свернуть окно.")
 end
 
@@ -4643,6 +4920,7 @@ local function stopRecording()
     S.rec = false
     S.gen = S.gen + 1
     S.pending = false
+    if S.detachButtonProbe then S.detachButtonProbe() end
     disconnectObservers()
     local released, releaseErr = releaseRemoteHook("recording stopped")
     updateRemoteButton()
@@ -4664,6 +4942,7 @@ local function clearJournal()
     S.polyResult = "Полигон: тест не запускался."
     S.lastSpinPlanned, S.lastSpinActual, S.lastSpinStage, S.lastSpinResult = nil, nil, nil, nil
     S.lastNormalResult = nil
+    S.manualProbe, S.autoProbe, S.lastManualProbe, S.lastAutoProbe = nil, nil, nil, nil
     S.clipboardLargeSkips = 0
     S.buf, S.wi, S.count, S.total, S.dropped, S.firstDrop = {}, 1, 0, 0, 0, nil
     S.tags, S.skips, S.errors, S.errSeen, S.errCount, S.lastErrLog = {}, {}, {}, {}, 0, 0
@@ -4756,6 +5035,10 @@ local function updateStatus()
     if S.closed then return end
     F.monitorTests()
     local now = os.clock()
+    if S.manualProbe and S.manualProbe.tailUntil and now >= S.manualProbe.tailUntil
+        and S.finishProbe then
+        S.finishProbe(S.manualProbe, S.manualProbe.tailReason or "manual_tail")
+    end
     if S.assignMode and (S.inputLock or now > (S.assignUntil or 0)) then
         S.assignMode, S.assignUntil = false, nil
         notify("Режим назначения кнопки завершён/истёк. Назначьте заново.", true)
