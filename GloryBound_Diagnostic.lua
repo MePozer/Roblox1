@@ -7,7 +7,7 @@ local Workspace = game:GetService("Workspace")
 local UIS = game:GetService("UserInputService")
 local GuiService = game:GetService("GuiService")
 
-local VERSION = "1.9"
+local VERSION = "1.10"
 local notify
 local PLACE_ID = tostring(game.PlaceId)
 local CAP = 3000
@@ -32,6 +32,9 @@ local POSITION_TARGET_SLOP = 5
 local POSITION_ROOT_SLOP = 5
 local ASSIGN_TIMEOUT = 10
 local POSITION_PREVIEW_TIMEOUT = 15
+local SPIN_CAL_TIMEOUT = 10
+local SPIN_MIN_HOLD = 10
+local SPIN_MAX_HOLD = 3000
 local T0 = os.clock()
 local WALL_START = "?"
 
@@ -120,7 +123,11 @@ local S = {
     lastButton = nil, attackButton = nil, inputBackend = nil, inputBackendWhy = "",
     inputBackends = {}, inputBackendOrder = {}, inputBackendName = nil,
     assignMode = false, assignUntil = nil, inputLock = nil, positionPreview = nil,
-    tapMs = 80, spinHoldMs = 700, action = nil, positionAction = nil,
+    tapMs = 80, spinHoldMs = 700, spinCalibratedMs = nil, spinCalibratedFor = nil,
+    spinCalibrationResult = "не калибровалось", spinCalibrationError = false,
+    calibration = nil, lastSpinPlanned = nil, lastSpinActual = nil, lastSpinStage = nil,
+    lastSpinResult = nil, lastNormalResult = nil,
+    action = nil, positionAction = nil,
     poly = nil, polyResult = "Полигон: тест не запускался.",
     clipboardLargeSkips = 0,
     objectIds = setmetatable({}, { __mode = "k" }), objectIdCount = 0, objectIdOverflow = 0,
@@ -1057,6 +1064,7 @@ local LINE = Color3.fromRGB(66, 74, 92)
 local GREEN = Color3.fromRGB(43, 112, 68)
 local RED = Color3.fromRGB(138, 48, 48)
 local BLUE = Color3.fromRGB(44, 84, 146)
+local PURPLE = Color3.fromRGB(92, 64, 132)
 local GRAY = Color3.fromRGB(58, 64, 76)
 local DARKRED = Color3.fromRGB(92, 38, 38)
 
@@ -1212,10 +1220,11 @@ local function draggable(frame, handle, onTap)
     end)))
 end
 
+U.draggable = draggable
 draggable(U.main, U.title)
 draggable(U.mini, U.mini, function()
     if (S.test.active or S.positionTest.active or S.action or S.positionAction or S.poly
-        or S.inputLock or S.positionPreview or S.assignMode)
+        or S.calibration or S.inputLock or S.positionPreview or S.assignMode)
         and type(S.stopAllTests) == "function" then
         S.stopAllTests("mini STOP")
         return
@@ -1392,6 +1401,7 @@ local function setupInput()
                     viewportY = viewport and math.floor(viewport.Y) or 0,
                     insetX = insetX, insetY = insetY }
                 if S.assignMode then
+                    local previousId = S.attackButton and S.attackButton.id or nil
                     S.attackButton = {
                         id = buttonId, class = className, x = input.Position.X, y = input.Position.Y,
                         at = os.clock(), button = button,
@@ -1400,6 +1410,14 @@ local function setupInput()
                         insetX = insetX, insetY = insetY,
                     }
                     S.assignMode, S.assignUntil = false, nil
+                    if previousId ~= buttonId and S.spinCalibratedFor then
+                        S.spinCalibratedMs, S.spinCalibratedFor = nil, nil
+                        S.spinHoldMs = 700
+                        S.spinCalibrationResult = "кнопка изменена: калибровка Spin требуется заново"
+                        S.spinCalibrationError = true
+                        say("CAL", "spin_calibration_invalidated button_changed old=" ..
+                            tostring(previousId) .. " new=" .. buttonId)
+                    end
                     say("CAL", string.format(
                         "assigned id=%s class=%s x=%.0f y=%.0f viewport=%dx%d; role=manual; not_proven",
                         buttonId, className, input.Position.X, input.Position.Y,
@@ -1411,6 +1429,12 @@ local function setupInput()
                 local session = { id = buttonId, class = className, start = os.clock(), logged = false,
                     kind = kind == Enum.UserInputType.Touch and "touch" or "click" }
                 touchSessions[input] = session
+                if S.calibration and S.calibration.active and S.calibration.buttonId == buttonId then
+                    S.calibration.downAt = os.clock()
+                    S.calibration.input = input
+                    S.spinCalibrationResult = "ожидание отпускания " .. buttonId
+                    say("CAL", "spin_down " .. buttonId)
+                end
                 if allow("input", buttonId, 8, 18) then
                     session.logged = true
                     say("BTN_DOWN", string.format("%s %s class=%s candidates=%d mode=%s",
@@ -1436,6 +1460,20 @@ local function setupInput()
         local session = touchSessions[input]
         if session then
             touchSessions[input] = nil
+            if S.calibration and S.calibration.active and S.calibration.input == input
+                and S.calibration.downAt then
+                local held = math.floor((os.clock() - S.calibration.downAt) * 1000 + 0.5)
+                S.spinCalibratedMs = held
+                S.spinCalibratedFor = session.id
+                S.spinHoldMs = math.clamp(held, 10, 3000)
+                S.spinCalibrationResult = string.format("измерено %dms для %s", held, session.id)
+                S.spinCalibrationError = false
+                S.calibration = nil
+                say("CAL", string.format("spin_hold measured=%dms button=%s", held, session.id))
+                notify(string.format("Spin hold: %dms (%s). План обновлён.", held, session.id))
+                U.setCollapsed(false)
+                if not S.closed and S.openPolygonPanel then pcall(S.openPolygonPanel) end
+            end
             if session.logged and allow("input", session.id, 8, 18) then
                 say("BTN_UP", string.format("%s %s class=%s held=%dms",
                     session.kind, session.id, session.class,
@@ -2551,6 +2589,16 @@ local function buildReport()
         S.inputBackend and S.inputBackend.name or "none"))
     add(string.format("Single params: tap=%dms spin_hold=%dms; no_loop; position=one CFrame write",
         S.tapMs or 80, S.spinHoldMs or 700))
+    add(string.format("P Spin: manual=%dms calibrated=%s button=%s; last plan=%s actual=%s stage=%s; %s",
+        S.spinHoldMs or 700,
+        S.spinCalibratedMs and (tostring(S.spinCalibratedMs) .. "ms") or "нет",
+        tostring(S.spinCalibratedFor or "—"),
+        S.lastSpinPlanned and (tostring(S.lastSpinPlanned) .. "ms") or "—",
+        S.lastSpinActual and (tostring(S.lastSpinActual) .. "ms") or "—",
+        tostring(S.lastSpinStage or "—"),
+        clean(S.lastSpinResult or "—", 100)))
+    add("P калибровка: " .. clean(S.spinCalibrationResult or "—", 120) ..
+        (S.spinCalibrationError and " (ошибка/требуется повтор)" or ""))
     if S.inputLock then
         add("INPUT LOCK: отпускание не подтверждено; повторные действия заблокированы: " ..
             clean(S.inputLock.reason, 120))
@@ -2947,6 +2995,17 @@ local function cancelActions(reason)
 end
 
 local function buildFeatures()
+local function cancelSpinCalibration(reason)
+    if not S.calibration then return false end
+    S.calibration = nil
+    S.spinCalibrationResult = "ошибка: " .. tostring(reason or "stop")
+    S.spinCalibrationError = true
+    say("CAL", "spin_calibration_cancelled reason=" .. tostring(reason or "stop"))
+    notify("Калибровка Spin отменена: " .. tostring(reason or "stop"), true)
+    return true
+end
+S.cancelSpinCalibration = cancelSpinCalibration
+
 local function startAttackTest(mode, targetOverride, source)
     if not S.rec then notify("Сначала начните запись.", true); return false end
     if S.poly then notify("Сначала завершите тест на полигоне (STOP).", true); return false end
@@ -3548,12 +3607,30 @@ local function cancelPoly(reason)
     local poly = S.poly
     if not poly then return false end
     poly.cancelled = true
-    if poly.down then releaseAction(poly, reason or "poly stop") end
+    local releaseOk, releaseErr, releaseStage = true, nil, nil
+    if poly.kind == "spin" then
+        if poly.downAt then
+            S.lastSpinActual = math.floor((os.clock() - poly.downAt) * 1000 + 0.5)
+        end
+        if poly.down then
+            releaseOk, releaseErr, releaseStage = releaseAction(poly, reason or "poly stop")
+        end
+        if releaseOk then
+            S.lastSpinStage = nil
+            S.lastSpinResult = "остановлено во время Spin; up подтверждён"
+        else
+            S.lastSpinStage = releaseStage or "up"
+            S.lastSpinResult = "остановлено; ошибка up: " .. clean(releaseErr or releaseStage, 80) .. "; INPUT LOCK"
+        end
+    elseif poly.down then
+        releaseOk, releaseErr, releaseStage = releaseAction(poly, reason or "poly stop")
+    end
     poly.active = false
     S.polyResult = "Полигон: остановлено (" .. tostring(reason or "STOP") .. ")" ..
         (S.inputLock and "; INPUT LOCK" or "; отпускание подтверждено")
     say("POLY", "stop reason=" .. tostring(reason or "STOP") ..
-        "; input_lock=" .. tostring(S.inputLock ~= nil))
+        "; input_lock=" .. tostring(S.inputLock ~= nil) ..
+        "; release_stage=" .. tostring(releaseStage or (releaseOk and "ok" or "?")))
     S.poly = nil
     notify(S.polyResult, S.inputLock ~= nil)
     return true
@@ -3567,6 +3644,11 @@ local function runPolygonAttack(kind)
         notify("Сначала завершите активный тест.", true); return
     end
     if kind ~= "normal" and kind ~= "spin" then return end
+    if kind == "spin" then
+        S.lastSpinPlanned = math.clamp(math.floor((S.spinHoldMs or 700) + 0.5), SPIN_MIN_HOLD, SPIN_MAX_HOLD)
+        S.lastSpinActual, S.lastSpinStage = nil, nil
+        S.lastSpinResult = "не запущен: проверка предусловий"
+    end
     local backend = S.inputBackend
     if not backend then notify("Input: none — ввод недоступен.", true); return end
     local button = S.attackButton
@@ -3579,13 +3661,22 @@ local function runPolygonAttack(kind)
     end
     if kind == "spin" and not backend.hold then notify("Backend не поддерживает hold.", true); return end
     if kind ~= "spin" and not backend.click and not backend.hold then notify("Backend не поддерживает click.", true); return end
+    local holdMs = math.clamp(math.floor((S.spinHoldMs or 700) + 0.5), SPIN_MIN_HOLD, SPIN_MAX_HOLD)
     local poly = { active = true, kind = kind, cancelled = false, down = false,
         backend = backend, x = button.x, y = button.y, buttonId = button.id,
-        startDeaths = S.deaths, startRoot = currentRoot, startedAt = os.clock() }
+        startDeaths = S.deaths, startRoot = currentRoot, startedAt = os.clock(),
+        holdMs = holdMs, downAt = nil }
     S.poly = poly
+    if kind == "spin" then
+        S.spinHoldMs = holdMs
+        S.lastSpinPlanned, S.lastSpinActual, S.lastSpinStage = holdMs, nil, nil
+        S.lastSpinResult = "выполняется: один down/up, без цикла"
+    else
+        S.lastNormalResult = nil
+    end
     S.polyResult = (kind == "spin" and "Spin" or "Обычная") .. ": выполняется..."
-    say("POLY", string.format("start kind=%s btn=%s backend=%s; target=none; no_movement; one_action",
-        kind, button.id, backend.name))
+    say("POLY", string.format("start kind=%s btn=%s backend=%s hold=%d; target=none; no_movement; one_action",
+        kind, button.id, backend.name, kind == "spin" and holdMs or 0))
     if S.hidePolygonPanel then pcall(S.hidePolygonPanel) end
     U.setCollapsed(true)
     task.spawn(function()
@@ -3598,6 +3689,11 @@ local function runPolygonAttack(kind)
         if not validNow then
             S.attackButton = nil
             S.polyResult = "Ошибка: кнопка устарела (" .. tostring(validWhy) .. ")"
+            if kind == "spin" then
+                S.lastSpinStage = nil
+                S.lastSpinActual = nil
+                S.lastSpinResult = "не запущен: кнопка устарела (" .. clean(validWhy, 60) .. ")"
+            end
             say("POLY", "validation_failed " .. clean(validWhy, 100))
             S.poly = nil
             if not S.closed and S.openPolygonPanel then pcall(S.openPolygonPanel) end
@@ -3607,7 +3703,20 @@ local function runPolygonAttack(kind)
             local ok, err, stage = safeInput(backend.down, poly.x, poly.y)
             if ok then
                 poly.down = true
-                task.wait(math.max(0.1, (S.spinHoldMs or 700) / 1000))
+                poly.downAt = os.clock()
+                say("POLY", string.format("spin_down accepted planned=%dms", poly.holdMs))
+                if poly.cancelled then
+                    local released, releaseErr, releaseStage = releaseAction(poly, "poly spin cancelled")
+                    if not released then S.lastSpinStage = releaseStage or "up" end
+                    S.lastSpinActual = 0
+                    if S.poly == poly then S.poly = nil end
+                    return
+                end
+                task.wait(math.max(0.01, poly.holdMs / 1000))
+                local beforeUp = os.clock()
+                poly.actualMs = math.floor((beforeUp - poly.downAt) * 1000 + 0.5)
+                S.lastSpinActual = poly.actualMs
+                say("POLY", string.format("spin_up begin actual=%dms", poly.actualMs))
                 if poly.cancelled then
                     if poly.down then releaseAction(poly, "poly spin cancelled") end
                     if S.poly == poly then S.poly = nil end
@@ -3615,16 +3724,26 @@ local function runPolygonAttack(kind)
                 end
                 local released, releaseErr, releaseStage = releaseAction(poly, "poly spin release")
                 if not released then
-                    S.polyResult = "Spin: ошибка " .. tostring(releaseStage or "up") .. "; INPUT LOCK"
-                    say("POLY", "release_failed stage=" .. tostring(releaseStage or "up") ..
+                    S.lastSpinStage = releaseStage or "up"
+                    S.lastSpinResult = "ошибка up; отпускание не подтверждено (INPUT LOCK)"
+                    S.polyResult = "Spin: ошибка " .. tostring(S.lastSpinStage) .. "; INPUT LOCK"
+                    say("POLY", "release_failed stage=" .. tostring(S.lastSpinStage) ..
                         " " .. clean(releaseErr, 120))
-                elseif ok then
+                else
+                    S.lastSpinStage = nil
+                    S.lastSpinResult = string.format(
+                        "down+up отправлены; факт %dms; Spin/попадание НЕ подтверждены", poly.actualMs or 0)
                     S.polyResult = "Spin: down+up без ошибки; попадание НЕ подтверждено"
-                    say("POLY", "input_sent kind=spin; activation=unverified")
+                    say("POLY", string.format(
+                        "input_sent kind=spin planned=%dms actual=%dms; activation=unverified",
+                        poly.holdMs, poly.actualMs or 0))
                 end
             else
-                S.polyResult = "Spin: ошибка " .. tostring(stage or "input") .. ": " .. clean(err, 120)
-                say("POLY", "input_failed stage=" .. tostring(stage or "input") .. " " .. clean(err, 120))
+                S.lastSpinStage = stage or "down"
+                S.lastSpinActual = nil
+                S.lastSpinResult = "ошибка " .. tostring(S.lastSpinStage) .. ": " .. clean(err, 100)
+                S.polyResult = "Spin: ошибка " .. tostring(S.lastSpinStage) .. ": " .. clean(err, 120)
+                say("POLY", "input_failed stage=" .. tostring(S.lastSpinStage) .. " " .. clean(err, 120))
             end
         else
             local ok, err, stage
@@ -3670,10 +3789,12 @@ end
 
 local function stopAllTests(reason)
     local hadPoly = S.poly ~= nil
+    local hadCalibration = S.calibration ~= nil
+    if S.calibration then cancelSpinCalibration(reason or "big stop") end
     cancelActions(reason or "big stop")
     if S.poly then cancelPoly(reason or "big stop") end
     local had = S.test.active or S.positionTest.active or S.action or S.positionAction
-        or S.inputLock or hadPoly
+        or S.inputLock or hadPoly or hadCalibration
     if S.test.active then stopAttackTest(reason or "big stop") end
     if S.positionTest.active then stopPositionTest(reason or "big stop") end
     S.features.normal, S.features.spin, S.features.blessing, S.features.hold = false, false, false, false
@@ -4153,10 +4274,13 @@ end
 local function createPolygonPanel()
     local vw = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize.X or 360
     local panelWidth = math.clamp(math.floor(vw * 0.90), 280, 340)
-    local panelHeight = 374
+    local panelHeight = 360
+    local viewport = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(360, 640)
+    local panelX = math.max(4, math.floor((viewport.X - panelWidth) / 2))
+    local panelY = math.max(4, math.floor((viewport.Y - panelHeight) / 2))
     local panel = mk("Frame", {
-        Name = "PolygonPanel", AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(panelWidth, panelHeight),
+        Name = "PolygonPanel", AnchorPoint = Vector2.new(0, 0),
+        Position = UDim2.fromOffset(panelX, panelY), Size = UDim2.fromOffset(panelWidth, panelHeight),
         BackgroundColor3 = BG, BorderSizePixel = 0, Visible = false, Active = true,
         ClipsDescendants = true, ZIndex = 44,
     }, root)
@@ -4177,42 +4301,57 @@ local function createPolygonPanel()
     corner(close, 7)
 
     local status = mk("TextLabel", {
-        Position = UDim2.fromOffset(10, 42), Size = UDim2.new(1, -20, 0, 74),
-        BackgroundTransparency = 1, Text = "", TextColor3 = MUTED, TextSize = 10,
+        Position = UDim2.fromOffset(10, 42), Size = UDim2.new(1, -20, 0, 66),
+        BackgroundTransparency = 1, Text = "", TextColor3 = MUTED, TextSize = 9,
         Font = Enum.Font.SourceSans, TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top, TextWrapped = true, ZIndex = 45,
     }, panel)
     local inner = panelWidth - 20
     local half = math.floor((inner - 8) / 2)
     local bInput = mk("TextButton", {
-        Position = UDim2.fromOffset(10, 118), Size = UDim2.fromOffset(inner, 28),
+        Position = UDim2.fromOffset(10, 108), Size = UDim2.fromOffset(inner, 28),
         BackgroundColor3 = PANEL2, BorderSizePixel = 0, Text = "Input: ...",
         TextColor3 = TEXT, TextSize = 11, Font = Enum.Font.SourceSansBold, ZIndex = 45,
     }, panel); corner(bInput, 7)
     local bAssign = mk("TextButton", {
-        Position = UDim2.fromOffset(10, 152), Size = UDim2.fromOffset(inner, 42),
+        Position = UDim2.fromOffset(10, 140), Size = UDim2.fromOffset(inner, 34),
         BackgroundColor3 = BLUE, BorderSizePixel = 0, Text = "Назначить атаку",
         TextColor3 = TEXT, TextSize = 14, Font = Enum.Font.SourceSansBold, ZIndex = 45,
     }, panel); corner(bAssign, 8)
     local bNormal = mk("TextButton", {
-        Position = UDim2.fromOffset(10, 202), Size = UDim2.fromOffset(half, 46),
+        Position = UDim2.fromOffset(10, 178), Size = UDim2.fromOffset(half, 40),
         BackgroundColor3 = GREEN, BorderSizePixel = 0, Text = "Тест обычной",
         TextColor3 = TEXT, TextSize = 13, Font = Enum.Font.SourceSansBold, TextWrapped = true, ZIndex = 45,
     }, panel); corner(bNormal, 8)
     local bSpin = mk("TextButton", {
-        Position = UDim2.fromOffset(10 + half + 8, 202), Size = UDim2.fromOffset(half, 46),
+        Position = UDim2.fromOffset(10 + half + 8, 178), Size = UDim2.fromOffset(half, 40),
         BackgroundColor3 = BLUE, BorderSizePixel = 0, Text = "Тест Spin",
         TextColor3 = TEXT, TextSize = 13, Font = Enum.Font.SourceSansBold, TextWrapped = true, ZIndex = 45,
     }, panel); corner(bSpin, 8)
+    local bCal = mk("TextButton", {
+        Position = UDim2.fromOffset(10, 222), Size = UDim2.new(1, -20, 0, 32),
+        BackgroundColor3 = PURPLE, BorderSizePixel = 0, Text = "Запомнить Spin: ручное удержание",
+        TextColor3 = TEXT, TextSize = 12, Font = Enum.Font.SourceSansBold, ZIndex = 45,
+    }, panel); corner(bCal, 8)
+    local bMinus = mk("TextButton", {
+        Position = UDim2.fromOffset(10, 258), Size = UDim2.fromOffset(half, 28),
+        BackgroundColor3 = PANEL2, BorderSizePixel = 0, Text = "Hold −50",
+        TextColor3 = TEXT, TextSize = 11, Font = Enum.Font.SourceSansBold, ZIndex = 45,
+    }, panel); corner(bMinus, 7)
+    local bPlus = mk("TextButton", {
+        Position = UDim2.fromOffset(10 + half + 8, 258), Size = UDim2.fromOffset(half, 28),
+        BackgroundColor3 = PANEL2, BorderSizePixel = 0, Text = "Hold +50",
+        TextColor3 = TEXT, TextSize = 11, Font = Enum.Font.SourceSansBold, ZIndex = 45,
+    }, panel); corner(bPlus, 7)
     local bStop = mk("TextButton", {
-        Position = UDim2.fromOffset(10, 256), Size = UDim2.new(1, -20, 0, 48),
+        Position = UDim2.fromOffset(10, 290), Size = UDim2.new(1, -20, 0, 40),
         BackgroundColor3 = RED, BorderSizePixel = 0, Text = "СТОП",
         TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 16, Font = Enum.Font.SourceSansBold, ZIndex = 45,
     }, panel); corner(bStop, 8)
     local note = mk("TextLabel", {
-        Position = UDim2.fromOffset(10, 312), Size = UDim2.new(1, -20, 0, 50),
+        Position = UDim2.fromOffset(10, 332), Size = UDim2.new(1, -20, 0, 24),
         BackgroundTransparency = 1,
-        Text = "Одно действие, без NPC и перемещения. Ошибка ввода показывается здесь. Отсутствие ошибки НЕ доказывает попадание.",
+        Text = "Одно действие, без NPC/перемещения. Калибровка: вручную удержите и отпустите кнопку. Ошибка API не равна успеху Spin.",
         TextColor3 = MUTED, TextSize = 9, Font = Enum.Font.SourceSans,
         TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
         TextWrapped = true, ZIndex = 45,
@@ -4220,26 +4359,40 @@ local function createPolygonPanel()
 
     local function refreshPolygon()
         local inputName = S.inputBackend and S.inputBackend.name or "none"
-        local detected = table.concat(S.inputBackendOrder or {}, ", ")
-        if detected == "" then detected = "none" end
         local buttonName = S.attackButton and S.attackButton.id or "не назначена"
         local recName = S.rec and "on" or "off"
         local lockName = S.inputLock and "INPUT LOCK" or "ok"
+        local holdMs = math.clamp(math.floor((S.spinHoldMs or 700) + 0.5), SPIN_MIN_HOLD, SPIN_MAX_HOLD)
+        local calText
+        if S.calibration then
+            calText = "ЖДУ UP (" .. tostring(S.calibration.buttonId) .. ")"
+        elseif S.spinCalibrationError then
+            calText = clean(S.spinCalibrationResult or "ошибка калибровки", 42)
+        elseif S.spinCalibratedMs then
+            calText = string.format("%dms (%s)", S.spinCalibratedMs, tostring(S.spinCalibratedFor or "?"))
+        else
+            calText = clean(S.spinCalibrationResult or "нет", 42)
+        end
+        local planText = S.lastSpinPlanned and (tostring(S.lastSpinPlanned) .. "ms") or "—"
+        local factText = S.lastSpinActual and (tostring(S.lastSpinActual) .. "ms") or "—"
+        local stageText = S.lastSpinStage or "—"
+        local resultText = clean(S.lastSpinResult or "—", 58)
         status.Text = string.format(
-            "Кнопка: %s | Input: %s\nDetected: %s\nЗапись: %s | Lock: %s\nРезультат: %s",
-            buttonName, inputName, detected, recName, lockName, clean(S.polyResult, 120)
+            "Input: %s | B: %s\nHold: %dms | Калибр: %s\nАвто: план %s / факт %s\nИтог: %s\nStage: %s | Lock: %s | rec: %s",
+            inputName, buttonName, holdMs, calText, planText, factText, resultText, stageText, lockName, recName
         )
-        bInput.Text = "Input: " .. inputName
+        bInput.Text = "Input: " .. inputName .. " (сменить)"
         bAssign.Text = S.assignMode and "Жду нажатие кнопки..." or "Назначить атаку"
         bAssign.BackgroundColor3 = S.assignMode and GREEN or BLUE
-        if S.poly then
-            bNormal.BackgroundColor3 = GRAY
-            bSpin.BackgroundColor3 = GRAY
-        else
-            bNormal.BackgroundColor3 = (S.inputBackend and S.attackButton and not S.inputLock) and GREEN or GRAY
-            bSpin.BackgroundColor3 = (S.inputBackend and S.attackButton and not S.inputLock) and BLUE or GRAY
-        end
-        bStop.BackgroundColor3 = (S.poly or S.assignMode or S.inputLock) and RED or GRAY
+        local busy = S.poly or S.calibration or S.assignMode or S.inputLock
+        bNormal.BackgroundColor3 = (S.inputBackend and S.attackButton and not busy) and GREEN or GRAY
+        bSpin.BackgroundColor3 = (S.inputBackend and S.attackButton and not busy) and BLUE or GRAY
+        bSpin.Text = string.format("Тест Spin\n%dms", holdMs)
+        bCal.Text = S.calibration and "Жду down/up..." or "Запомнить Spin (ручной)"
+        bCal.BackgroundColor3 = (not busy or S.calibration) and PURPLE or GRAY
+        bMinus.BackgroundColor3 = (not busy) and PANEL2 or GRAY
+        bPlus.BackgroundColor3 = (not busy) and PANEL2 or GRAY
+        bStop.BackgroundColor3 = busy and RED or GRAY
     end
 
     local function open()
@@ -4250,6 +4403,7 @@ local function createPolygonPanel()
         panel.Visible = false
     end
     S.openPolygonPanel, S.hidePolygonPanel, S.updatePolygonPanel = open, hide, refreshPolygon
+    if U.draggable then U.draggable(panel, title) end
 
     local function ensureRecording(fn)
         if S.rec then fn(); return end
@@ -4265,8 +4419,8 @@ local function createPolygonPanel()
     end
 
     local function cycleInput()
-        if S.inputLock or S.assignMode or S.poly or S.test.active or S.action or S.positionAction then
-            notify("Нельзя менять Input во время действия/INPUT LOCK.", true)
+        if S.inputLock or S.assignMode or S.calibration or S.poly or S.test.active or S.action or S.positionAction then
+            notify("Нельзя менять Input во время действия/калибровки/INPUT LOCK.", true)
             return
         end
         local order = S.inputBackendOrder or {}
@@ -4287,21 +4441,72 @@ local function createPolygonPanel()
         refreshPolygon()
     end
 
+    local function startSpinCalibration()
+        local function failCalibration(message)
+            S.spinCalibrationResult = "ошибка: " .. tostring(message)
+            S.spinCalibrationError = true
+            notify("Калибровка: " .. tostring(message), true)
+            refreshPolygon()
+        end
+        if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
+        if S.calibration then notify("Калибровка уже идёт: удержите и отпустите кнопку.", true); return end
+        if S.assignMode then notify("Сначала завершите назначение кнопки.", true); return end
+        if S.poly or S.test.active or S.action or S.positionTest.active or S.positionAction then
+            notify("Сначала завершите активное действие/тест.", true); return
+        end
+        if not S.attackButton then failCalibration("кнопка атаки не назначена"); return end
+        ensureRecording(function()
+            local button = S.attackButton
+            if not button then failCalibration("кнопка атаки не назначена"); return end
+            local valid, why = validateAttackButton()
+            if not valid then
+                failCalibration("кнопка исчезла/устарела: " .. tostring(why) .. "; назначьте заново")
+                return
+            end
+            S.calibration = {
+                active = true, started = os.clock(), buttonId = button.id,
+                buttonClass = button.class, x = button.x, y = button.y,
+            }
+            S.spinCalibrationResult = "ожидание down/up " .. button.id
+            S.spinCalibrationError = false
+            say("CAL", string.format(
+                "spin_calibration_start button=%s class=%s hold_mode=manual; timeout=%ds",
+                button.id, button.class, SPIN_CAL_TIMEOUT))
+            hide()
+            U.setCollapsed(true)
+            notify("Калибровка: удерживайте и отпустите " .. button.id .. ". Панель скрыта.")
+        end)
+    end
+
+    local function adjustHold(delta)
+        if S.calibration or S.poly or S.action or S.assignMode or S.inputLock then
+            notify("Нельзя менять Hold во время действия/калибровки.", true); return
+        end
+        S.spinHoldMs = math.clamp((S.spinHoldMs or 700) + delta, SPIN_MIN_HOLD, SPIN_MAX_HOLD)
+        refreshPolygon()
+    end
+
     uiConn(close.Activated:Connect(guard("poly-close", hide)))
     uiConn(U.polyButton.Activated:Connect(guard("poly-open", open)))
     uiConn(bInput.Activated:Connect(guard("poly-input", cycleInput)))
     uiConn(bAssign.Activated:Connect(guard("poly-assign", function()
         if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
+        if S.calibration then notify("Сначала завершите или дождитесь окончания калибровки.", true); return end
         ensureRecording(function() beginAssignMode() end)
     end)))
     uiConn(bNormal.Activated:Connect(guard("poly-normal", function()
         if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
+        if S.calibration then notify("Сначала завершите калибровку Spin.", true); return end
         ensureRecording(function() runPolygonAttack("normal") end)
     end)))
     uiConn(bSpin.Activated:Connect(guard("poly-spin", function()
         if S.inputLock then notify("INPUT LOCK: сначала подтвердите отпускание.", true); return end
+        if S.calibration then notify("Сначала завершите калибровку Spin.", true); return end
         ensureRecording(function() runPolygonAttack("spin") end)
     end)))
+    uiConn(bCal.Activated:Connect(guard("poly-cal", startSpinCalibration)))
+    uiConn(bMinus.Activated:Connect(guard("poly-hold-minus", function() adjustHold(-50) end)))
+    uiConn(bPlus.Activated:Connect(guard("poly-hold-plus", function() adjustHold(50) end)))
     uiConn(bStop.Activated:Connect(guard("poly-stop", function()
         stopAllTests("polygon STOP")
         refreshPolygon()
@@ -4316,6 +4521,8 @@ return {
     monitorTests = monitorTests,
     positionError = positionError,
     clearPositionPreview = clearPositionPreview,
+    validateAttackButton = validateAttackButton,
+    cancelSpinCalibration = cancelSpinCalibration,
 }
 end
 local F = buildFeatures()
@@ -4328,7 +4535,7 @@ local function closeDiagnostics()
     if S.closed then return end
     local stopOk = true
     if S.test.active or S.positionTest.active or S.action or S.positionAction
-        or S.poly or S.inputLock or S.positionPreview or S.assignMode then
+        or S.poly or S.calibration or S.inputLock or S.positionPreview or S.assignMode then
         stopOk = pcall(F.stopAllTests, "UI closed")
     end
     if not stopOk then
@@ -4384,6 +4591,10 @@ local function startRecording()
     -- attackButton is kept across recording restarts and validated before use.
     S.action, S.positionAction = nil, nil
     S.assignMode, S.assignUntil, S.positionPreview = false, nil, nil
+    S.poly, S.polyResult = nil, "Полигон: тест не запускался."
+    S.calibration = nil
+    S.lastSpinPlanned, S.lastSpinActual, S.lastSpinStage, S.lastSpinResult = nil, nil, nil, nil
+    S.lastNormalResult = nil
     S.features.normal, S.features.spin, S.features.blessing, S.features.hold = false, false, false, false
     resetStringIds()
     local generation = S.gen
@@ -4422,7 +4633,7 @@ end
 local function stopRecording()
     if not S.rec then notify("Запись уже остановлена.", true); return end
     if S.test.active or S.positionTest.active or S.action or S.positionAction
-        or S.poly or S.inputLock or S.positionPreview or S.assignMode then
+        or S.poly or S.calibration or S.inputLock or S.positionPreview or S.assignMode then
         pcall(F.stopAllTests, "recording stopped")
     end
     local now = os.clock()
@@ -4446,10 +4657,13 @@ end
 
 local function clearJournal()
     if S.test.active or S.positionTest.active or S.action or S.positionAction
-        or S.poly or S.inputLock or S.positionPreview or S.assignMode then
+        or S.poly or S.calibration or S.inputLock or S.positionPreview or S.assignMode then
         pcall(F.stopAllTests, "journal cleared")
     end
     S.test.lastSummary, S.positionTest.lastSummary = nil, nil
+    S.polyResult = "Полигон: тест не запускался."
+    S.lastSpinPlanned, S.lastSpinActual, S.lastSpinStage, S.lastSpinResult = nil, nil, nil, nil
+    S.lastNormalResult = nil
     S.clipboardLargeSkips = 0
     S.buf, S.wi, S.count, S.total, S.dropped, S.firstDrop = {}, 1, 0, 0, 0, nil
     S.tags, S.skips, S.errors, S.errSeen, S.errCount, S.lastErrLog = {}, {}, {}, {}, 0, 0
@@ -4546,6 +4760,22 @@ local function updateStatus()
         S.assignMode, S.assignUntil = false, nil
         notify("Режим назначения кнопки завершён/истёк. Назначьте заново.", true)
     end
+    if S.calibration then
+        local expired = now - (S.calibration.started or now) > SPIN_CAL_TIMEOUT
+        local valid, why = true, ""
+        if F.validateAttackButton then
+            local ok, result, reason = pcall(F.validateAttackButton)
+            if ok then valid, why = result, reason or "" end
+        end
+        if expired or not valid then
+            local reason = expired and "timeout: нет отпускания" or ("кнопка исчезла/устарела: " .. tostring(why))
+            F.cancelSpinCalibration(reason)
+            if not S.closed then
+                U.setCollapsed(false)
+                if S.openPolygonPanel then pcall(S.openPolygonPanel) end
+            end
+        end
+    end
     if S.positionPreview then
         local preview = S.positionPreview
         local target = preview.targetModel and enemyByModel[preview.targetModel] or nil
@@ -4626,7 +4856,7 @@ local function updateStatus()
     U.capsLabel.Text = targetLine .. "\n" .. capsText
     updateRemoteButton()
     if S.test.active or S.positionTest.active or S.action or S.positionAction or S.poly
-        or S.inputLock or S.positionPreview or S.assignMode then
+        or S.calibration or S.inputLock or S.positionPreview or S.assignMode then
         U.mini.Text = "STOP"
         U.mini.BackgroundColor3 = RED
     elseif S.rec then
